@@ -21,6 +21,7 @@ from maa.agent.agent_server import AgentServer
 from maa.tasker import Tasker
 
 import agent.action.bazaar_bridge_fishing
+import agent.action.chop
 import agent.action.claim_tasks
 import agent.action.close_game
 import agent.action.coastal_fishing
@@ -30,7 +31,10 @@ import agent.action.daily_tasks
 import agent.action.exploration
 import agent.action.fishing
 import agent.action.game_key
+import agent.action.harvest
+import agent.action.planet_scan
 import agent.action.start_game
+import agent.action.water
 import agent.recognition.ui_template
 
 
