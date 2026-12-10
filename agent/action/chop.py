@@ -24,6 +24,7 @@ from client_config import parse_custom_param
 from daily.exploration import PICKUP_LABEL_HARVEST, PICKUP_LABEL_PICK, PickupDetector
 from daily.runtime import ROOT, Runtime
 from food_vision import FoodVision
+from tree_vision import TreeDetectorAI, pick_nearest_tree
 from navigation.planet_map import (
     PlanetZone,
     load_planet_map,
@@ -294,6 +295,34 @@ def _collect_drops(runtime: Runtime, detector, *, cooldown_sec: float, max_picku
     return picked
 
 
+# Rough yaw per screen pixel (~77 deg horizontal FOV over 1280 px); the aim loop re-detects
+# after every turn, so errors in this constant only cost an extra correction step.
+AIM_DEG_PER_PX = 0.06
+AIM_CENTRE_TOLERANCE_PX = 70
+
+
+def _aim_at_nearest_tree(runtime: Runtime, tree_det: TreeDetectorAI, *, scan_turns: int = 5) -> bool:
+    """Turn until the nearest detected tree is centred. Scans in 60 deg steps if none is visible."""
+    for scan in range(scan_turns + 1):
+        if runtime.stopped:
+            return False
+        target = pick_nearest_tree(tree_det.detect(runtime.capture()))
+        if target is not None:
+            for _ in range(3):
+                dx = target.cx - 640.0
+                if abs(dx) <= AIM_CENTRE_TOLERANCE_PX:
+                    break
+                turn_camera_deg(runtime, dx * AIM_DEG_PER_PX)
+                nxt = pick_nearest_tree(tree_det.detect(runtime.capture()))
+                if nxt is None:
+                    break
+                target = nxt
+            return True
+        if scan < scan_turns:
+            turn_camera_deg(runtime, 60.0)
+    return False
+
+
 def _bump_chop_zone(
     runtime: Runtime,
     adapter,
@@ -311,6 +340,7 @@ def _bump_chop_zone(
     max_pickups_per_spot: int,
     time_budget_sec: float,
     counters: dict[str, int],
+    tree_det: TreeDetectorAI | None = None,
 ) -> tuple[str, str | None]:
     """Chop inside one grove by bumping into trees. Returns `(stop_reason, player_name)`."""
     deadline = time.monotonic() + time_budget_sec
@@ -331,14 +361,16 @@ def _bump_chop_zone(
             runtime, detector, cooldown_sec=pickup_cooldown_sec, max_pickups=max_pickups_per_spot
         )
 
-        blocked = _walk_until_blocked(runtime, adapter, max_sec=2.4, slow_walk=slow_walk)
+        aimed = tree_det is not None and tree_det.ready and _aim_at_nearest_tree(runtime, tree_det)
+        blocked = _walk_until_blocked(runtime, adapter, max_sec=4.0 if aimed else 2.4, slow_walk=slow_walk)
         if runtime.stopped:
             return "manual_stop", player_name
         counters["spots"] += 1
 
         if not blocked:
             misses_in_row += 1
-            turn_camera_deg(runtime, 55.0 * turn_sign)
+            if not aimed:
+                turn_camera_deg(runtime, 55.0 * turn_sign)
         else:
             tree_drops = 0
             for round_idx in range(4):
@@ -439,6 +471,11 @@ def run_planet_map_chop(
     fv = FoodVision() if food_vision is None else food_vision
     det = _build_pickup_detector() if (detector is None and auto_pickup) else detector
     adapter = runtime._foreground_input()
+    tree_det = TreeDetectorAI()
+    if tree_det.ready:
+        runtime.log(f"已加载树木识别模型（{tree_det.backend}），林区内会先瞄准最近的树再走过去。")
+    else:
+        runtime.log("未找到树木识别模型 resource/model/tree/tree_det.onnx，林区内使用撞树模式。")
     spots_visited = 0
     swings = 0
     pickups = 0
@@ -517,6 +554,7 @@ def run_planet_map_chop(
                 max_pickups_per_spot=max_pickups_per_spot,
                 time_budget_sec=budget,
                 counters=zone_counters,
+                tree_det=tree_det,
             )
             runtime.log(f"「{zone.name}」结束：砍到 {zone_counters['trees']} 棵树，挥斧 {zone_counters['swings']} 次。")
             spots_visited += zone_counters["spots"]
@@ -532,6 +570,7 @@ def run_planet_map_chop(
         stop_reason = "manual_stop"
     finally:
         adapter.release()
+        tree_det.close()
 
     if stop_reason == "manual_stop":
         runtime.log(
