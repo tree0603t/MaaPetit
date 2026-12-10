@@ -41,19 +41,6 @@ STITCH_X1 = 1120
 STITCH_Y0 = 78
 STITCH_Y1 = 480
 
-_DIR_TO_OVERLAP_REGION: dict[str, str] = {
-    "east": "left",
-    "west": "right",
-    "south": "top",
-    "north": "bottom",
-}
-_STEP_HINT_PX: dict[str, tuple[float, float]] = {
-    "east": (280.0, 0.0),
-    "west": (-280.0, 0.0),
-    "south": (0.0, 150.0),
-    "north": (0.0, -150.0),
-}
-
 COARSE_SCALES = [0.75 + 0.05 * i for i in range(11)]  # 0.75 .. 1.25
 REG_SCALES = [0.80 + 0.05 * i for i in range(9)]      # 0.80 .. 1.20
 DEFAULT_IMAGE_FILE = "planet_panorama.png"
@@ -426,129 +413,97 @@ def _blend_tiles(
     return pano, valid_mask, final_tfs
 
 
-def _translation_dir_ok(tx: float, ty: float, expected_dir: str | None) -> bool:
-    if expected_dir == "east":
-        return 15.0 <= tx <= 620.0 and abs(ty) <= 100.0
-    if expected_dir == "west":
-        return -620.0 <= tx <= -15.0 and abs(ty) <= 100.0
-    if expected_dir == "south":
-        return 15.0 <= ty <= 340.0 and abs(tx) <= 100.0
-    if expected_dir == "north":
-        return -340.0 <= ty <= -15.0 and abs(tx) <= 100.0
-    return True
-
-
-def _match_translation_pair(
-    base_bgr: np.ndarray,
-    mov_bgr: np.ndarray,
-    mov_mask: np.ndarray,
-    *,
+def _match_hp_strip(
+    base_hp: np.ndarray,
+    mov_hp: np.ndarray,
     expected_dir: str | None = None,
-    base_half: np.ndarray | None = None,
-) -> tuple[float, float, float] | None:
-    """Fast `scale = 1.0` translation matcher `(score, tx, ty)` mapping `mov_bgr` into `base_bgr`."""
-    region = _DIR_TO_OVERLAP_REGION.get(expected_dir) if expected_dir else None
-    patches = _extract_subpatches(mov_bgr, mov_mask, region=region)[:6]
-    if not patches and region is not None:
-        patches = _extract_subpatches(mov_bgr, mov_mask, region=None)[:6]
-    if not patches:
-        return None
+) -> tuple[float, float, float]:
+    """Match a large high-pass overlap strip `(score, tx, ty)` mapping `mov` into `base`."""
+    bh, bw = base_hp.shape[:2]
+    if expected_dir == "east":
+        px0, py0, pw, ph = 12, 14, int(bw * 0.42), bh - 28
+        tx_min, tx_max, ty_min, ty_max = 5, int(bw * 0.62), -20, 20
+    elif expected_dir == "west":
+        pw, ph = int(bw * 0.42), bh - 28
+        px0, py0 = bw - pw - 12, 14
+        tx_min, tx_max, ty_min, ty_max = -int(bw * 0.62), -5, -20, 20
+    elif expected_dir == "south":
+        px0, py0, pw, ph = 20, 10, bw - 40, int(bh * 0.48)
+        tx_min, tx_max, ty_min, ty_max = -25, 25, 5, int(bh * 0.72)
+    elif expected_dir == "north":
+        pw, ph = bw - 40, int(bh * 0.48)
+        px0, py0 = 20, bh - ph - 10
+        tx_min, tx_max, ty_min, ty_max = -25, 25, -int(bh * 0.72), -5
+    else:
+        px0, py0, pw, ph = int(bw * 0.2), int(bh * 0.2), int(bw * 0.6), int(bh * 0.6)
+        tx_min, tx_max, ty_min, ty_max = -bw, bw, -bh, bh
 
-    bh, bw = base_bgr.shape[:2]
-    if base_half is None:
-        base_half = cv2.resize(base_bgr, (max(1, bw // 2), max(1, bh // 2)), interpolation=cv2.INTER_AREA)
-    hh, hw = base_half.shape[:2]
-    hits: list[tuple[float, float, float, float, float, int, int, np.ndarray, np.ndarray]] = []
+    tpl = mov_hp[py0 : py0 + ph, px0 : px0 + pw]
+    rx0 = max(0, px0 + tx_min)
+    ry0 = max(0, py0 + ty_min)
+    rx1 = min(bw, px0 + tx_max + pw)
+    ry1 = min(bh, py0 + ty_max + ph)
+    if rx1 - rx0 < pw or ry1 - ry0 < ph:
+        rx0, ry0, rx1, ry1 = 0, 0, bw, bh
+    roi = base_hp[ry0:ry1, rx0:rx1]
+    res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+    res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    lx = rx0 + int(max_loc[0])
+    ly = ry0 + int(max_loc[1])
+    return float(max_val), float(lx - px0) * 2.0, float(ly - py0) * 2.0
 
-    for px, py, patch_bgr, pmask in patches:
-        sw = max(16, patch_bgr.shape[1] // 2)
-        sh = max(16, patch_bgr.shape[0] // 2)
-        if sw >= hw - 2 or sh >= hh - 2:
-            continue
-        resized = cv2.resize(patch_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
-        rmask_b = cv2.resize(pmask.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
-        rmask = rmask_b.astype(np.uint8) * 255
-        res = cv2.matchTemplate(base_half, resized, cv2.TM_CCOEFF_NORMED, mask=rmask)
-        res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val < 0.70:
-            continue
-        lx, ly = int(max_loc[0]), int(max_loc[1])
-        mae = _patch_bgr_mae(base_half, lx, ly, resized, rmask_b)
-        if mae > 40.0:
-            continue
-        tx = lx * 2.0 - float(px)
-        ty = ly * 2.0 - float(py)
-        if not _translation_dir_ok(tx, ty, expected_dir):
-            continue
-        comb = float(max_val) * (1.0 - mae / 140.0)
-        hits.append((comb, float(max_val), mae, tx, ty, px, py, patch_bgr, pmask))
 
-    if not hits:
-        return None
+def _solve_positions_irls(
+    n: int,
+    edges: list[tuple[int, int, float, float, float]],
+    *,
+    iterations: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Globally align tile coordinates using Cauchy-IRLS weighted least squares."""
+    pos_x = np.zeros(n, dtype=np.float64)
+    pos_y = np.zeros(n, dtype=np.float64)
+    if n <= 1 or not edges:
+        return pos_x, pos_y
 
-    best_cluster: list[tuple[float, float, float, float, float, int, int, np.ndarray, np.ndarray]] = []
-    best_rank = (0, 0.0)
-    for h in hits:
-        cl = [x for x in hits if abs(x[3] - h[3]) <= 18.0 and abs(x[4] - h[4]) <= 18.0]
-        rank = (len(cl), sum(x[0] for x in cl))
-        if rank > best_rank:
-            best_rank = rank
-            best_cluster = cl
-
-    if len(best_cluster) < 2 and not (
-        len(best_cluster) == 1 and best_cluster[0][1] >= 0.86 and best_cluster[0][2] <= 32.0
-    ):
-        return None
-
-    wsum = sum(x[0] for x in best_cluster)
-    est_tx = sum(x[3] * x[0] for x in best_cluster) / wsum
-    est_ty = sum(x[4] * x[0] for x in best_cluster) / wsum
-
-    # Local +/-10px refinement at full 1.0x resolution
-    fine_hits: list[tuple[float, float, float]] = []
-    for _, _, _, _, _, px, py, patch_bgr, pmask in best_cluster:
-        ph, pw = patch_bgr.shape[:2]
-        lx0 = int(round(px + est_tx))
-        ly0 = int(round(py + est_ty))
-        wx0 = max(0, lx0 - 10)
-        wy0 = max(0, ly0 - 10)
-        wx1 = min(bw, lx0 + pw + 10)
-        wy1 = min(bh, ly0 + ph + 10)
-        if wx1 - wx0 < pw or wy1 - wy0 < ph:
-            continue
-        roi = base_bgr[wy0:wy1, wx0:wx1]
-        pmask_u8 = pmask.astype(np.uint8) * 255
-        res = cv2.matchTemplate(roi, patch_bgr, cv2.TM_CCOEFF_NORMED, mask=pmask_u8)
-        res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val < 0.70:
-            continue
-        fx = wx0 + int(max_loc[0])
-        fy = wy0 + int(max_loc[1])
-        mae = _patch_bgr_mae(base_bgr, fx, fy, patch_bgr, pmask)
-        if mae > 40.0:
-            continue
-        tx = float(fx - px)
-        ty = float(fy - py)
-        if abs(tx - est_tx) <= 14.0 and abs(ty - est_ty) <= 14.0:
-            comb = float(max_val) * (1.0 - mae / 140.0)
-            fine_hits.append((comb, tx, ty))
-
-    if not fine_hits:
-        return (float(len(best_cluster)) + (wsum / len(best_cluster)), est_tx, est_ty)
-
-    fw = sum(x[0] for x in fine_hits)
-    fin_tx = sum(x[1] * x[0] for x in fine_hits) / fw
-    fin_ty = sum(x[2] * x[0] for x in fine_hits) / fw
-    return (float(len(best_cluster)) + max(x[0] for x in fine_hits), fin_tx, fin_ty)
+    weights = np.array([max(0.01, float(e[2]) ** 2) for e in edges], dtype=np.float64)
+    for _ in range(iterations):
+        mat_a = np.zeros((n, n), dtype=np.float64)
+        vec_bx = np.zeros(n, dtype=np.float64)
+        vec_by = np.zeros(n, dtype=np.float64)
+        for (u, v, _, dx, dy), w in zip(edges, weights):
+            mat_a[u, u] += w
+            mat_a[v, v] += w
+            mat_a[u, v] -= w
+            mat_a[v, u] -= w
+            vec_bx[u] -= w * dx
+            vec_bx[v] += w * dx
+            vec_by[u] -= w * dy
+            vec_by[v] += w * dy
+        mat_a[0, 0] += 1e6
+        # Mild diagonal regularization in case any node becomes weakly connected after outlier down-weighting.
+        mat_a += np.eye(n, dtype=np.float64) * 1e-6
+        pos_x = np.linalg.solve(mat_a, vec_bx)
+        pos_y = np.linalg.solve(mat_a, vec_by)
+        res_err = np.array(
+            [
+                math.hypot((pos_x[v] - pos_x[u]) - dx, (pos_y[v] - pos_y[u]) - dy)
+                for u, v, _, dx, dy in edges
+            ],
+            dtype=np.float64,
+        )
+        weights = np.array(
+            [max(1e-4, (float(e[2]) ** 2) / (1.0 + (err / 12.0) ** 2)) for e, err in zip(edges, res_err)],
+            dtype=np.float64,
+        )
+    return pos_x, pos_y
 
 
 def stitch_same_scale_frames(
     frames: list[np.ndarray],
     directions: list[str | None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[TileTransform]]:
-    """Fast vignette-free `scale = 1.0` translation stitcher with row loop-closure."""
+    """Fast high-pass BGR overlap-strip + 2D grid Cauchy-IRLS global stitcher."""
     if not frames:
         raise ValueError("没有可拼接的地图截图")
     loaded = [crop_map_stitch_canvas(f) for f in frames]
@@ -558,81 +513,48 @@ def stitch_same_scale_frames(
     if n == 1:
         return crops[0].copy(), masks[0].copy(), [TileTransform(1.0, 0.0, 0.0)]
 
-    placed: dict[int, TileTransform] = {0: TileTransform(1.0, 0.0, 0.0)}
-    placed_order: list[int] = [0]
     halves = [
-        cv2.resize(c, (max(1, c.shape[1] // 2), max(1, c.shape[0] // 2)), interpolation=cv2.INTER_AREA)
+        cv2.resize(c, (max(1, c.shape[1] // 2), max(1, c.shape[0] // 2)), interpolation=cv2.INTER_AREA).astype(
+            np.float32
+        )
         for c in crops
     ]
+    hp = [h - cv2.GaussianBlur(h, (0, 0), 9.0) for h in halves]
 
-    for k in range(1, n):
-        exp_dir = directions[k] if (directions and k < len(directions)) else None
-        prev_idx = placed_order[-1]
-        hit = _match_translation_pair(
-            crops[prev_idx], crops[k], masks[k], expected_dir=exp_dir, base_half=halves[prev_idx]
-        )
-        anchor_idx = prev_idx
-        if hit is None and exp_dir is not None:
-            hit = _match_translation_pair(
-                crops[prev_idx], crops[k], masks[k], expected_dir=None, base_half=halves[prev_idx]
-            )
-        if hit is None:
-            hx, hy = _STEP_HINT_PX.get(exp_dir or "", (0.0, 0.0))
-            pred_tx = placed[prev_idx].tx + hx
-            pred_ty = placed[prev_idx].ty + hy
-            ch, cw = crops[k].shape[:2]
-            cands = [
-                (math.hypot(placed[j].tx - pred_tx, placed[j].ty - pred_ty), j)
-                for j in placed_order[:-1]
-                if math.hypot(placed[j].tx - pred_tx, placed[j].ty - pred_ty) <= max(cw, ch) * 1.4
-            ]
-            cands.sort(key=lambda item: item[0])
-            for _, alt_idx in cands[:5]:
-                hit = _match_translation_pair(
-                    crops[alt_idx], crops[k], masks[k], expected_dir=None, base_half=halves[alt_idx]
-                )
-                if hit is not None:
-                    anchor_idx = alt_idx
-                    break
-        if hit is None:
-            continue
+    edges: list[tuple[int, int, float, float, float]] = []
+    if directions is not None and len(directions) == n:
+        rows: list[list[int]] = [[0]]
+        for k in range(1, n):
+            d = directions[k]
+            if d in {"south", "north"}:
+                rows.append([k])
+            else:
+                rows[-1].append(k)
+            val, tx, ty = _match_hp_strip(hp[k - 1], hp[k], d)
+            edges.append((k - 1, k, val, tx, ty))
 
-        sc0, rtx0, rty0 = hit
-        cand_tx = placed[anchor_idx].tx + rtx0
-        cand_ty = placed[anchor_idx].ty + rty0
-        estimates: list[tuple[float, float, float]] = [(sc0, cand_tx, cand_ty)]
+        for r in range(len(rows) - 1):
+            r0, r1 = rows[r], rows[r + 1]
+            vdir = directions[r1[0]] if directions[r1[0]] in {"south", "north"} else "south"
+            for idx0, u in enumerate(r0):
+                idx1 = len(r1) - 1 - round(idx0 * (len(r1) - 1) / max(1, len(r0) - 1))
+                v = r1[max(0, min(len(r1) - 1, idx1))]
+                if v == u + 1:
+                    continue
+                val, tx, ty = _match_hp_strip(hp[u], hp[v], vdir)
+                edges.append((u, v, val, tx, ty))
+    else:
+        for i in range(n):
+            for j in range(i + 1, n):
+                val, tx, ty = _match_hp_strip(hp[i], hp[j], None)
+                if val >= 0.25:
+                    edges.append((i, j, val, tx, ty))
+        if not edges:
+            raise RuntimeError("同尺度地图截图重叠不足，无法自动拼接。")
 
-        ch, cw = crops[k].shape[:2]
-        nearby = [
-            (math.hypot(cand_tx - placed[j].tx, cand_ty - placed[j].ty), j)
-            for j in placed_order
-            if j != anchor_idx
-            and abs(cand_tx - placed[j].tx) <= cw * 0.85
-            and abs(cand_ty - placed[j].ty) <= ch * 0.85
-        ]
-        nearby.sort(key=lambda item: item[0])
-        for _, nb_idx in nearby[:1]:
-            nb_hit = _match_translation_pair(
-                crops[nb_idx], crops[k], masks[k], expected_dir=None, base_half=halves[nb_idx]
-            )
-            if nb_hit is None:
-                continue
-            nb_sc, nb_rtx, nb_rty = nb_hit
-            alt_tx = placed[nb_idx].tx + nb_rtx
-            alt_ty = placed[nb_idx].ty + nb_rty
-            if abs(alt_tx - cand_tx) <= 35.0 and abs(alt_ty - cand_ty) <= 35.0:
-                estimates.append((nb_sc, alt_tx, alt_ty))
-
-        w_tot = sum(e[0] for e in estimates)
-        fin_tx = sum(e[1] * e[0] for e in estimates) / w_tot
-        fin_ty = sum(e[2] * e[0] for e in estimates) / w_tot
-        placed[k] = TileTransform(1.0, fin_tx, fin_ty)
-        placed_order.append(k)
-
-    kept_crops = [crops[i] for i in placed_order]
-    kept_masks = [masks[i] for i in placed_order]
-    kept_tfs = [placed[i] for i in placed_order]
-    return _blend_tiles(kept_crops, kept_masks, kept_tfs)
+    pos_x, pos_y = _solve_positions_irls(n, edges)
+    tfs = [TileTransform(1.0, float(pos_x[i]), float(pos_y[i])) for i in range(n)]
+    return _blend_tiles(crops, masks, tfs)
 
 
 def stitch_map_frames(
