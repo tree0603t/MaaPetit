@@ -1,0 +1,72 @@
+{
+  "MaaPetit_ScanPlanetMap": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.scan_planet_map",
+    "custom_action_param": {
+      "scan_pattern": "cross_5",
+      "preserve_existing": true
+    },
+    "timeout": 300000
+  },
+  "MaaPetit_AutoHarvest": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.auto_harvest",
+    "custom_action_param": {
+      "mode": "planet_map",
+      "rows": 4,
+      "cols": 4,
+      "step_ms": 380,
+      "row_step_ms": 380,
+      "direction": "right",
+      "also_pickup": true,
+      "slow_walk": false,
+      "harvest_cooldown_ms": 350,
+      "max_presses_per_cell": 5,
+      "px_per_cell": 28
+    },
+    "timeout": 900000
+  },
+  "MaaPetit_AutoWater": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.auto_water",
+    "custom_action_param": {
+      "mode": "planet_map",
+      "rows": 4,
+      "cols": 4,
+      "step_ms": 380,
+      "row_step_ms": 380,
+      "direction": "right",
+      "auto_eat": true,
+      "slow_walk": false,
+      "water_cooldown_ms": 650,
+      "presses_per_cell": 1,
+      "px_per_cell": 28
+    },
+    "timeout": 900000
+  },
+  "MaaPetit_AutoChop": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.auto_chop",
+    "custom_action_param": {
+      "mode": "planet_map",
+      "rows": 3,
+      "cols": 4,
+      "step_ms": 520,
+      "row_step_ms": 520,
+      "direction": "right",
+      "swings_per_spot": 3,
+      "swing_interval_ms": 580,
+      "auto_pickup": true,
+      "auto_eat": true,
+      "slow_walk": false,
+      "pickup_cooldown_ms": 320,
+      "max_pickups_per_spot": 6,
+      "px_per_spot": 36
+    },
+    "timeout": 900000
+  }
+}

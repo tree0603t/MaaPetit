@@ -1,0 +1,789 @@
+{
+  "option": {
+    "ScanPlanetMap_Pattern": {
+      "type": "select",
+      "label": "$option.ScanPlanetMap_Pattern.label",
+      "description": "$option.ScanPlanetMap_Pattern.description",
+      "default_case": "cross_5",
+      "cases": [
+        {
+          "name": "cross_5",
+          "label": "$option.ScanPlanetMap_Pattern.case.cross_5",
+          "pipeline_override": {
+            "MaaPetit_ScanPlanetMap": {
+              "custom_action_param": {
+                "scan_pattern": "cross_5"
+              }
+            }
+          }
+        },
+        {
+          "name": "grid_9",
+          "label": "$option.ScanPlanetMap_Pattern.case.grid_9",
+          "pipeline_override": {
+            "MaaPetit_ScanPlanetMap": {
+              "custom_action_param": {
+                "scan_pattern": "grid_9"
+              }
+            }
+          }
+        },
+        {
+          "name": "current",
+          "label": "$option.ScanPlanetMap_Pattern.case.current",
+          "pipeline_override": {
+            "MaaPetit_ScanPlanetMap": {
+              "custom_action_param": {
+                "scan_pattern": "current"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ScanPlanetMap_PreserveExisting": {
+      "type": "switch",
+      "label": "$option.ScanPlanetMap_PreserveExisting.label",
+      "description": "$option.ScanPlanetMap_PreserveExisting.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_ScanPlanetMap": {
+              "custom_action_param": {
+                "preserve_existing": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_ScanPlanetMap": {
+              "custom_action_param": {
+                "preserve_existing": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoHarvest_Mode": {
+      "type": "select",
+      "label": "$option.AutoHarvest_Mode.label",
+      "description": "$option.AutoHarvest_Mode.description",
+      "default_case": "planet_map",
+      "cases": [
+        {
+          "name": "planet_map",
+          "label": "$option.AutoHarvest_Mode.case.planet_map",
+          "pipeline_override": {
+            "MaaPetit_AutoHarvest": {
+              "custom_action_param": {
+                "mode": "planet_map"
+              }
+            }
+          }
+        },
+        {
+          "name": "grid",
+          "label": "$option.AutoHarvest_Mode.case.grid",
+          "option": [
+            "AutoHarvest_GridSize",
+            "AutoHarvest_Direction"
+          ],
+          "pipeline_override": {
+            "MaaPetit_AutoHarvest": {
+              "custom_action_param": {
+                "mode": "grid"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoHarvest_GridSize": {
+      "type": "input",
+      "label": "$option.AutoHarvest_GridSize.label",
+      "description": "$option.AutoHarvest_GridSize.description",
+      "inputs": [
+        {
+          "name": "rows",
+          "label": "$option.AutoHarvest_GridSize.input.rows.label",
+          "description": "$option.AutoHarvest_GridSize.input.rows.description",
+          "default": "4",
+          "placeholder": "4",
+          "pipeline_type": "int",
+          "verify": "^([1-9]|[12][0-9]|30)$",
+          "pattern_msg": "$option.AutoHarvest_GridSize.input.pattern_msg"
+        },
+        {
+          "name": "cols",
+          "label": "$option.AutoHarvest_GridSize.input.cols.label",
+          "description": "$option.AutoHarvest_GridSize.input.cols.description",
+          "default": "4",
+          "placeholder": "4",
+          "pipeline_type": "int",
+          "verify": "^([1-9]|[12][0-9]|30)$",
+          "pattern_msg": "$option.AutoHarvest_GridSize.input.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_AutoHarvest": {
+          "custom_action_param": {
+            "rows": "{rows}",
+            "cols": "{cols}"
+          }
+        }
+      }
+    },
+    "AutoHarvest_Direction": {
+      "type": "select",
+      "label": "$option.AutoHarvest_Direction.label",
+      "description": "$option.AutoHarvest_Direction.description",
+      "default_case": "right",
+      "cases": [
+        {
+          "name": "right",
+          "label": "$option.AutoHarvest_Direction.case.right",
+          "pipeline_override": {
+            "MaaPetit_AutoHarvest": {
+              "custom_action_param": {
+                "direction": "right"
+              }
+            }
+          }
+        },
+        {
+          "name": "left",
+          "label": "$option.AutoHarvest_Direction.case.left",
+          "pipeline_override": {
+            "MaaPetit_AutoHarvest": {
+              "custom_action_param": {
+                "direction": "left"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoHarvest_StepTiming": {
+      "type": "input",
+      "label": "$option.AutoHarvest_StepTiming.label",
+      "description": "$option.AutoHarvest_StepTiming.description",
+      "inputs": [
+        {
+          "name": "step_ms",
+          "label": "$option.AutoHarvest_StepTiming.input.step_ms.label",
+          "description": "$option.AutoHarvest_StepTiming.input.step_ms.description",
+          "default": "380",
+          "placeholder": "380",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{2,3}$",
+          "pattern_msg": "$option.AutoHarvest_StepTiming.input.pattern_msg"
+        },
+        {
+          "name": "row_step_ms",
+          "label": "$option.AutoHarvest_StepTiming.input.row_step_ms.label",
+          "description": "$option.AutoHarvest_StepTiming.input.row_step_ms.description",
+          "default": "380",
+          "placeholder": "380",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{2,3}$",
+          "pattern_msg": "$option.AutoHarvest_StepTiming.input.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_AutoHarvest": {
+          "custom_action_param": {
+            "step_ms": "{step_ms}",
+            "row_step_ms": "{row_step_ms}"
+          }
+        }
+      }
+    },
+    "AutoHarvest_AlsoPickup": {
+      "type": "switch",
+      "label": "$option.AutoHarvest_AlsoPickup.label",
+      "description": "$option.AutoHarvest_AlsoPickup.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_AutoHarvest": {
+              "custom_action_param": {
+                "also_pickup": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_AutoHarvest": {
+              "custom_action_param": {
+                "also_pickup": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoHarvest_SlowWalk": {
+      "type": "switch",
+      "label": "$option.AutoHarvest_SlowWalk.label",
+      "description": "$option.AutoHarvest_SlowWalk.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_AutoHarvest": {
+              "custom_action_param": {
+                "slow_walk": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_AutoHarvest": {
+              "custom_action_param": {
+                "slow_walk": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoWater_Mode": {
+      "type": "select",
+      "label": "$option.AutoWater_Mode.label",
+      "description": "$option.AutoWater_Mode.description",
+      "default_case": "planet_map",
+      "cases": [
+        {
+          "name": "planet_map",
+          "label": "$option.AutoWater_Mode.case.planet_map",
+          "pipeline_override": {
+            "MaaPetit_AutoWater": {
+              "custom_action_param": {
+                "mode": "planet_map"
+              }
+            }
+          }
+        },
+        {
+          "name": "grid",
+          "label": "$option.AutoWater_Mode.case.grid",
+          "option": [
+            "AutoWater_GridSize",
+            "AutoWater_Direction"
+          ],
+          "pipeline_override": {
+            "MaaPetit_AutoWater": {
+              "custom_action_param": {
+                "mode": "grid"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoWater_GridSize": {
+      "type": "input",
+      "label": "$option.AutoWater_GridSize.label",
+      "description": "$option.AutoWater_GridSize.description",
+      "inputs": [
+        {
+          "name": "rows",
+          "label": "$option.AutoWater_GridSize.input.rows.label",
+          "description": "$option.AutoWater_GridSize.input.rows.description",
+          "default": "4",
+          "placeholder": "4",
+          "pipeline_type": "int",
+          "verify": "^([1-9]|[12][0-9]|30)$",
+          "pattern_msg": "$option.AutoWater_GridSize.input.pattern_msg"
+        },
+        {
+          "name": "cols",
+          "label": "$option.AutoWater_GridSize.input.cols.label",
+          "description": "$option.AutoWater_GridSize.input.cols.description",
+          "default": "4",
+          "placeholder": "4",
+          "pipeline_type": "int",
+          "verify": "^([1-9]|[12][0-9]|30)$",
+          "pattern_msg": "$option.AutoWater_GridSize.input.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_AutoWater": {
+          "custom_action_param": {
+            "rows": "{rows}",
+            "cols": "{cols}"
+          }
+        }
+      }
+    },
+    "AutoWater_Direction": {
+      "type": "select",
+      "label": "$option.AutoWater_Direction.label",
+      "description": "$option.AutoWater_Direction.description",
+      "default_case": "right",
+      "cases": [
+        {
+          "name": "right",
+          "label": "$option.AutoWater_Direction.case.right",
+          "pipeline_override": {
+            "MaaPetit_AutoWater": {
+              "custom_action_param": {
+                "direction": "right"
+              }
+            }
+          }
+        },
+        {
+          "name": "left",
+          "label": "$option.AutoWater_Direction.case.left",
+          "pipeline_override": {
+            "MaaPetit_AutoWater": {
+              "custom_action_param": {
+                "direction": "left"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoWater_StepTiming": {
+      "type": "input",
+      "label": "$option.AutoWater_StepTiming.label",
+      "description": "$option.AutoWater_StepTiming.description",
+      "inputs": [
+        {
+          "name": "step_ms",
+          "label": "$option.AutoWater_StepTiming.input.step_ms.label",
+          "description": "$option.AutoWater_StepTiming.input.step_ms.description",
+          "default": "380",
+          "placeholder": "380",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{2,3}$",
+          "pattern_msg": "$option.AutoWater_StepTiming.input.pattern_msg"
+        },
+        {
+          "name": "row_step_ms",
+          "label": "$option.AutoWater_StepTiming.input.row_step_ms.label",
+          "description": "$option.AutoWater_StepTiming.input.row_step_ms.description",
+          "default": "380",
+          "placeholder": "380",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{2,3}$",
+          "pattern_msg": "$option.AutoWater_StepTiming.input.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_AutoWater": {
+          "custom_action_param": {
+            "step_ms": "{step_ms}",
+            "row_step_ms": "{row_step_ms}"
+          }
+        }
+      }
+    },
+    "AutoWater_AutoEat": {
+      "type": "switch",
+      "label": "$option.AutoWater_AutoEat.label",
+      "description": "$option.AutoWater_AutoEat.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_AutoWater": {
+              "custom_action_param": {
+                "auto_eat": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_AutoWater": {
+              "custom_action_param": {
+                "auto_eat": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoWater_SlowWalk": {
+      "type": "switch",
+      "label": "$option.AutoWater_SlowWalk.label",
+      "description": "$option.AutoWater_SlowWalk.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_AutoWater": {
+              "custom_action_param": {
+                "slow_walk": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_AutoWater": {
+              "custom_action_param": {
+                "slow_walk": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoChop_Mode": {
+      "type": "select",
+      "label": "$option.AutoChop_Mode.label",
+      "description": "$option.AutoChop_Mode.description",
+      "default_case": "planet_map",
+      "cases": [
+        {
+          "name": "planet_map",
+          "label": "$option.AutoChop_Mode.case.planet_map",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "mode": "planet_map"
+              }
+            }
+          }
+        },
+        {
+          "name": "grid",
+          "label": "$option.AutoChop_Mode.case.grid",
+          "option": [
+            "AutoChop_GridSize",
+            "AutoChop_Direction"
+          ],
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "mode": "grid"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoChop_GridSize": {
+      "type": "input",
+      "label": "$option.AutoChop_GridSize.label",
+      "description": "$option.AutoChop_GridSize.description",
+      "inputs": [
+        {
+          "name": "rows",
+          "label": "$option.AutoChop_GridSize.input.rows.label",
+          "description": "$option.AutoChop_GridSize.input.rows.description",
+          "default": "3",
+          "placeholder": "3",
+          "pipeline_type": "int",
+          "verify": "^([1-9]|[12][0-9]|30)$",
+          "pattern_msg": "$option.AutoChop_GridSize.input.pattern_msg"
+        },
+        {
+          "name": "cols",
+          "label": "$option.AutoChop_GridSize.input.cols.label",
+          "description": "$option.AutoChop_GridSize.input.cols.description",
+          "default": "4",
+          "placeholder": "4",
+          "pipeline_type": "int",
+          "verify": "^([1-9]|[12][0-9]|30)$",
+          "pattern_msg": "$option.AutoChop_GridSize.input.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_AutoChop": {
+          "custom_action_param": {
+            "rows": "{rows}",
+            "cols": "{cols}"
+          }
+        }
+      }
+    },
+    "AutoChop_Direction": {
+      "type": "select",
+      "label": "$option.AutoChop_Direction.label",
+      "description": "$option.AutoChop_Direction.description",
+      "default_case": "right",
+      "cases": [
+        {
+          "name": "right",
+          "label": "$option.AutoChop_Direction.case.right",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "direction": "right"
+              }
+            }
+          }
+        },
+        {
+          "name": "left",
+          "label": "$option.AutoChop_Direction.case.left",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "direction": "left"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoChop_SwingsPerSpot": {
+      "type": "input",
+      "label": "$option.AutoChop_SwingsPerSpot.label",
+      "description": "$option.AutoChop_SwingsPerSpot.description",
+      "inputs": [
+        {
+          "name": "swings_per_spot",
+          "label": "$option.AutoChop_SwingsPerSpot.input.swings_per_spot.label",
+          "description": "$option.AutoChop_SwingsPerSpot.input.swings_per_spot.description",
+          "default": "3",
+          "placeholder": "3",
+          "pipeline_type": "int",
+          "verify": "^([1-9]|10)$",
+          "pattern_msg": "$option.AutoChop_SwingsPerSpot.input.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_AutoChop": {
+          "custom_action_param": {
+            "swings_per_spot": "{swings_per_spot}"
+          }
+        }
+      }
+    },
+    "AutoChop_StepTiming": {
+      "type": "input",
+      "label": "$option.AutoChop_StepTiming.label",
+      "description": "$option.AutoChop_StepTiming.description",
+      "inputs": [
+        {
+          "name": "step_ms",
+          "label": "$option.AutoChop_StepTiming.input.step_ms.label",
+          "description": "$option.AutoChop_StepTiming.input.step_ms.description",
+          "default": "520",
+          "placeholder": "520",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{2,3}$",
+          "pattern_msg": "$option.AutoChop_StepTiming.input.pattern_msg"
+        },
+        {
+          "name": "row_step_ms",
+          "label": "$option.AutoChop_StepTiming.input.row_step_ms.label",
+          "description": "$option.AutoChop_StepTiming.input.row_step_ms.description",
+          "default": "520",
+          "placeholder": "520",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{2,3}$",
+          "pattern_msg": "$option.AutoChop_StepTiming.input.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_AutoChop": {
+          "custom_action_param": {
+            "step_ms": "{step_ms}",
+            "row_step_ms": "{row_step_ms}"
+          }
+        }
+      }
+    },
+    "AutoChop_AutoPickup": {
+      "type": "switch",
+      "label": "$option.AutoChop_AutoPickup.label",
+      "description": "$option.AutoChop_AutoPickup.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "auto_pickup": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "auto_pickup": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoChop_AutoEat": {
+      "type": "switch",
+      "label": "$option.AutoChop_AutoEat.label",
+      "description": "$option.AutoChop_AutoEat.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "auto_eat": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "auto_eat": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoChop_SlowWalk": {
+      "type": "switch",
+      "label": "$option.AutoChop_SlowWalk.label",
+      "description": "$option.AutoChop_SlowWalk.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "slow_walk": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "slow_walk": false
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "task": [
+    {
+      "name": "scan_planet_map",
+      "label": "$task.scan_planet_map.label",
+      "description": "$task.scan_planet_map.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_ScanPlanetMap",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "ScanPlanetMap_Pattern",
+        "ScanPlanetMap_PreserveExisting"
+      ]
+    },
+    {
+      "name": "auto_harvest",
+      "label": "$task.auto_harvest.label",
+      "description": "$task.auto_harvest.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_AutoHarvest",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "AutoHarvest_Mode",
+        "AutoHarvest_StepTiming",
+        "AutoHarvest_AlsoPickup",
+        "AutoHarvest_SlowWalk"
+      ]
+    },
+    {
+      "name": "auto_water",
+      "label": "$task.auto_water.label",
+      "description": "$task.auto_water.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_AutoWater",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "AutoWater_Mode",
+        "AutoWater_StepTiming",
+        "AutoWater_AutoEat",
+        "AutoWater_SlowWalk"
+      ]
+    },
+    {
+      "name": "auto_chop",
+      "label": "$task.auto_chop.label",
+      "description": "$task.auto_chop.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_AutoChop",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "AutoChop_Mode",
+        "AutoChop_SwingsPerSpot",
+        "AutoChop_StepTiming",
+        "AutoChop_AutoPickup",
+        "AutoChop_AutoEat",
+        "AutoChop_SlowWalk"
+      ]
+    }
+  ]
+}

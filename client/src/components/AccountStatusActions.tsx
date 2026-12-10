@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   Flower2,
+  Map as MapIcon,
   SlidersHorizontal,
   Sparkles,
   Sprout,
@@ -28,6 +29,7 @@ import type { FlowerColorId, FlowerFamilyId } from '@/utils/flowerHybrid';
 import { CookingWorkbenchModal } from './CookingWorkbenchModal';
 import { CropWorkbenchModal, type CropWorkbenchTab } from './CropWorkbenchModal';
 import { FlowerWorkbenchModal } from './FlowerWorkbenchModal';
+import { PlanetRouteWorkbenchModal } from './PlanetRouteWorkbenchModal';
 import { ASSIST_ITEMS, ResidentAssistModal } from './ResidentAssistModal';
 import { SwitchTrack } from './ui/SwitchTrack';
 
@@ -58,6 +60,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
   const [cropOpen, setCropOpen] = useState(false);
   const [cropInitialTab, setCropInitialTab] = useState<CropWorkbenchTab>('radiant');
   const [cookingOpen, setCookingOpen] = useState(false);
+  const [planetRouteOpen, setPlanetRouteOpen] = useState(false);
 
   const openCropWorkbench = (tab: CropWorkbenchTab = 'radiant') => {
     setCropInitialTab(tab);
@@ -143,6 +146,15 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
           <ChefHat className="h-3.5 w-3.5 text-accent" />
           {t('quickAssist.cookingWorkbenchShort')}
         </button>
+        <button
+          type="button"
+          onClick={() => setPlanetRouteOpen(true)}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-secondary px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-accent/40 hover:bg-accent/10 hover:text-accent"
+          title={t('quickAssist.planetRouteWorkbenchTooltip')}
+        >
+          <MapIcon className="h-3.5 w-3.5 text-accent" />
+          {t('quickAssist.planetRouteWorkbenchShort')}
+        </button>
         {isTauri() && (
           <>
             <button
@@ -209,6 +221,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
           onJumpToFlower={handleJumpToFlower}
         />
         <CookingWorkbenchModal open={cookingOpen} onClose={() => setCookingOpen(false)} />
+        <PlanetRouteWorkbenchModal open={planetRouteOpen} onClose={() => setPlanetRouteOpen(false)} />
       </div>
     );
   }
@@ -272,8 +285,8 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
         </button>
       </div>
 
-      {/* 三大工作台：紧凑 3 列图标磁贴 */}
-      <div className="grid grid-cols-3 gap-2">
+      {/* 常用工作台：2×2 磁贴布局 */}
+      <div className="grid grid-cols-2 gap-2">
         <button
           type="button"
           onClick={() => {
@@ -325,6 +338,23 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
           </span>
           <span className="max-w-full truncate text-[11.5px] leading-tight text-text-secondary">
             {t('quickAssist.cookingTileSub')}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setPlanetRouteOpen(true)}
+          className="flex flex-col items-center gap-1.5 rounded-xl border border-border/70 bg-bg-primary/70 px-2 py-2.5 text-center transition-colors hover:border-accent/45 hover:bg-accent/10 group"
+          title={t('quickAssist.planetRouteWorkbenchTooltip')}
+        >
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/16 text-sky-600 dark:text-sky-300 transition-transform group-hover:scale-105">
+            <MapIcon className="h-4 w-4" />
+          </span>
+          <span className="max-w-full truncate text-[12.5px] font-semibold leading-tight text-text-primary group-hover:text-accent transition-colors">
+            {t('quickAssist.planetRouteTileTitle')}
+          </span>
+          <span className="max-w-full truncate text-[11.5px] leading-tight text-text-secondary">
+            {t('quickAssist.planetRouteTileSub')}
           </span>
         </button>
       </div>
@@ -475,6 +505,7 @@ export function AccountStatusActions({ compact = false }: AccountStatusActionsPr
         onJumpToFlower={handleJumpToFlower}
       />
       <CookingWorkbenchModal open={cookingOpen} onClose={() => setCookingOpen(false)} />
+      <PlanetRouteWorkbenchModal open={planetRouteOpen} onClose={() => setPlanetRouteOpen(false)} />
     </div>
   );
 }

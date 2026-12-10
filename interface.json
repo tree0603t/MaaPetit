@@ -14,8 +14,8 @@
   "description": "$interface.description",
   "contact": "$interface.contact",
   "license": "AGPL-3.0-only AND LGPL-3.0-only AND Apache-2.0 AND MIT",
-  "github": "https://github.com/architect9331/MaaPetit",
-  "mirrorchyan_rid": "MaaPetit",
+  "github": "https://github.com/tree0603t/MaaPetit",
+  "mirrorchyan_rid": "",
   "mirrorchyan_multiplatform": true,
   "telemetry": {
     "sentry": {
@@ -29,8 +29,8 @@
       "coastal_sample_endpoint": "https://diagnostics.maanikki.cn/maapetit-diagnostics/coastal-samples/upload"
     }
   },
-  "auto_update_ui": true,
-  "auto_update_maafw": true,
+  "auto_update_ui": false,
+  "auto_update_maafw": false,
   "icon": "resource/icon.png",
   "agent_OS": [
     "win"
@@ -116,6 +116,7 @@
     "tasks/Routine.json",
     "tasks/Fishing.json",
     "tasks/Cooking.json",
+    "tasks/Harvest.json",
     "tasks/CloseGame.json",
     "tasks/Daily.json",
     "tasks/Exploration.json",
