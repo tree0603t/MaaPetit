@@ -11,6 +11,7 @@ import {
   Map as MapIcon,
   MousePointer2,
   Navigation,
+  RefreshCw,
   RotateCcw,
   Save,
   Sprout,
@@ -276,6 +277,9 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
     ctx.restore();
   }, [zones, waypoints, selected, tool]);
 
+  const drawRef = useRef(draw);
+  drawRef.current = draw;
+
   const resetView = useCallback(() => {
     const img = imgRef.current;
     const wrap = wrapRef.current;
@@ -289,8 +293,8 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
       oy: (ch - img.naturalHeight * scale) / 2,
     };
     setZoomPct(Math.round(scale * 100));
-    draw();
-  }, [draw]);
+    drawRef.current();
+  }, []);
 
   const loadImageFromBytes = useCallback(
     (bytes: Uint8Array, name: string, keepExistingBytes = true) => {
@@ -317,27 +321,26 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
     [resetView, t],
   );
 
-  // Auto-load config/planet_map.json & config/planet_panorama.png on open in Tauri
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    (async () => {
+  const loadFromDisk = useCallback(
+    async (manual = false, isCancelled?: () => boolean) => {
       if (!isTauri()) return;
       try {
         const dir = await getConfigDir();
-        if (cancelled) return;
+        if (isCancelled?.()) return;
         setConfigDirLabel(dir);
         const fs = await import('@tauri-apps/plugin-fs');
         const mapJsonPath = joinPath(dir, 'planet_map.json');
         let targetImageName = DEFAULT_IMAGE_FILE;
+        let loadedJson = false;
         if (await fs.exists(mapJsonPath)) {
           const text = await fs.readTextFile(mapJsonPath);
-          if (cancelled) return;
+          if (isCancelled?.()) return;
           const parsed = normalizeDoc(JSON.parse(text));
           setZones(parsed.zones);
           setWaypoints(parsed.waypoints);
           setSelected(null);
           historyRef.current = [];
+          loadedJson = true;
           if (parsed.imageFile) targetImageName = parsed.imageFile;
         }
         const imgPath = joinPath(dir, targetImageName);
@@ -347,20 +350,41 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
           : (await fs.exists(fallbackImgPath))
             ? fallbackImgPath
             : null;
-        if (resolvedImg && !cancelled) {
+        if (resolvedImg && !isCancelled?.()) {
           const bytes = await fs.readFile(resolvedImg);
-          if (!cancelled) {
+          if (!isCancelled?.()) {
             loadImageFromBytes(bytes, targetImageName, false);
+            if (manual) {
+              toast.success(t('planetWorkbench.reloadSuccess'));
+            }
           }
+        } else if (manual) {
+          toast.info(
+            loadedJson ? t('planetWorkbench.reloadImageMissing') : t('planetWorkbench.emptyDesc'),
+          );
         }
-      } catch {
-        // 首次尚无配置文件时静默等待用户导入或扫描
+      } catch (err) {
+        console.error('[PlanetWorkbench] auto-load failed:', err);
+        if (manual) {
+          toast.error(err instanceof Error ? err.message : t('planetWorkbench.loadImageFailed'));
+        }
       }
-    })();
+    },
+    [loadImageFromBytes, t],
+  );
+
+  const loadFromDiskRef = useRef(loadFromDisk);
+  loadFromDiskRef.current = loadFromDisk;
+
+  // Auto-load config/planet_map.json & config/planet_panorama.png on open in Tauri
+  useEffect(() => {
+    if (!open || !isTauri()) return;
+    let cancelled = false;
+    void loadFromDiskRef.current(false, () => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [open, loadImageFromBytes]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -781,6 +805,16 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
                 e.target.value = '';
               }}
             />
+            {isTauri() ? (
+              <button
+                type="button"
+                onClick={() => void loadFromDisk(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-bg-primary px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-bg-hover"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-accent" />
+                {t('planetWorkbench.reloadConfig')}
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => imgInputRef.current?.click()}

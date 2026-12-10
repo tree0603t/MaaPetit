@@ -4,8 +4,19 @@
       "type": "select",
       "label": "$option.ScanPlanetMap_Pattern.label",
       "description": "$option.ScanPlanetMap_Pattern.description",
-      "default_case": "cross_5",
+      "default_case": "full_auto",
       "cases": [
+        {
+          "name": "full_auto",
+          "label": "$option.ScanPlanetMap_Pattern.case.full_auto",
+          "pipeline_override": {
+            "MaaPetit_ScanPlanetMap": {
+              "custom_action_param": {
+                "scan_pattern": "full_auto"
+              }
+            }
+          }
+        },
         {
           "name": "cross_5",
           "label": "$option.ScanPlanetMap_Pattern.case.cross_5",
