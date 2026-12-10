@@ -4,7 +4,7 @@
     "action": "Custom",
     "custom_action": "maapetit.scan_planet_map",
     "custom_action_param": {
-      "scan_pattern": "cross_5",
+      "scan_pattern": "full_auto",
       "preserve_existing": true
     },
     "timeout": 300000

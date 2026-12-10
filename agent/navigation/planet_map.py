@@ -292,6 +292,266 @@ def _invert_transform(tf: TileTransform) -> TileTransform:
     return TileTransform(scale=inv_s, tx=-tf.tx * inv_s, ty=-tf.ty * inv_s)
 
 
+def _blend_tiles(
+    crops: list[np.ndarray],
+    masks: list[np.ndarray],
+    transforms: list[TileTransform],
+) -> tuple[np.ndarray, np.ndarray, list[TileTransform]]:
+    """Feather-blend cropped map tiles using their resolved transforms."""
+    n = len(crops)
+    if n == 1:
+        return crops[0].copy(), masks[0].copy(), [TileTransform(1.0, 0.0, 0.0)]
+
+    scales = sorted(tf.scale for tf in transforms)
+    median_scale = scales[len(scales) // 2]
+    norm_tfs = [
+        TileTransform(
+            scale=tf.scale / median_scale,
+            tx=tf.tx / median_scale,
+            ty=tf.ty / median_scale,
+        )
+        for tf in transforms
+    ]
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for crop, tf in zip(crops, norm_tfs):
+        ch, cw = crop.shape[:2]
+        xs.extend([tf.tx, tf.tx + cw * tf.scale])
+        ys.extend([tf.ty, tf.ty + ch * tf.scale])
+
+    pad = 24
+    min_x = min(xs) - pad
+    min_y = min(ys) - pad
+    pano_w = int(np.ceil(max(xs) - min_x + pad))
+    pano_h = int(np.ceil(max(ys) - min_y + pad))
+    final_tfs = [
+        TileTransform(scale=tf.scale, tx=tf.tx - min_x, ty=tf.ty - min_y)
+        for tf in norm_tfs
+    ]
+
+    weight_cache: dict[tuple[int, int], np.ndarray] = {}
+    accum = np.zeros((pano_h, pano_w, 3), dtype=np.float32)
+    weight_sum = np.zeros((pano_h, pano_w), dtype=np.float32)
+
+    for crop, tmask, tf in zip(crops, masks, final_tfs):
+        ch, cw = crop.shape[:2]
+        base_weight = weight_cache.get((ch, cw))
+        if base_weight is None:
+            yy, xx = np.mgrid[0:ch, 0:cw]
+            dx = np.minimum(xx + 1, cw - xx).astype(np.float32) / (cw * 0.5)
+            dy = np.minimum(yy + 1, ch - yy).astype(np.float32) / (ch * 0.5)
+            base_weight = np.clip(np.minimum(dx, dy), 0.01, 1.0) ** 2
+            weight_cache[(ch, cw)] = base_weight
+
+        dw = max(1, int(round(cw * tf.scale)))
+        dh = max(1, int(round(ch * tf.scale)))
+        interp = cv2.INTER_AREA if tf.scale < 1.0 else cv2.INTER_LINEAR
+        warped_img = cv2.resize(crop, (dw, dh), interpolation=interp).astype(np.float32)
+        warped_w = cv2.resize(
+            base_weight * tmask.astype(np.float32), (dw, dh), interpolation=cv2.INTER_LINEAR
+        )
+
+        ox, oy = int(round(tf.tx)), int(round(tf.ty))
+        x0, y0 = max(0, ox), max(0, oy)
+        x1, y1 = min(pano_w, ox + dw), min(pano_h, oy + dh)
+        if x1 <= x0 or y1 <= y0:
+            continue
+
+        sx0, sy0 = x0 - ox, y0 - oy
+        sx1, sy1 = sx0 + (x1 - x0), sy0 + (y1 - y0)
+        w_slice = warped_w[sy0:sy1, sx0:sx1]
+        accum[y0:y1, x0:x1] += warped_img[sy0:sy1, sx0:sx1] * w_slice[:, :, None]
+        weight_sum[y0:y1, x0:x1] += w_slice
+
+    valid_mask = weight_sum > 1e-4
+    pano = np.zeros((pano_h, pano_w, 3), dtype=np.uint8)
+    pano[valid_mask] = np.clip(accum[valid_mask] / weight_sum[valid_mask, None], 0, 255).astype(np.uint8)
+    return pano, valid_mask, final_tfs
+
+
+def _translation_dir_ok(tx: float, ty: float, expected_dir: str | None) -> bool:
+    if expected_dir == "east":
+        return tx >= -40.0 and abs(ty) <= 180.0
+    if expected_dir == "west":
+        return tx <= 40.0 and abs(ty) <= 180.0
+    if expected_dir == "south":
+        return ty >= -40.0 and abs(tx) <= 180.0
+    if expected_dir == "north":
+        return ty <= 40.0 and abs(tx) <= 180.0
+    return True
+
+
+def _match_translation_pair(
+    base_bgr: np.ndarray,
+    mov_bgr: np.ndarray,
+    mov_mask: np.ndarray,
+    *,
+    expected_dir: str | None = None,
+) -> tuple[float, float, float] | None:
+    """Fast `scale = 1.0` translation matcher `(score, tx, ty)` mapping `mov_bgr` into `base_bgr`."""
+    patches = _extract_subpatches(mov_bgr, mov_mask)[:8]
+    if not patches:
+        return None
+
+    bh, bw = base_bgr.shape[:2]
+    base_half = cv2.resize(base_bgr, (max(1, bw // 2), max(1, bh // 2)), interpolation=cv2.INTER_AREA)
+    hh, hw = base_half.shape[:2]
+    hits: list[tuple[float, float, float, float, float, int, int, np.ndarray, np.ndarray]] = []
+
+    for px, py, patch_bgr, pmask in patches:
+        sw = max(16, patch_bgr.shape[1] // 2)
+        sh = max(16, patch_bgr.shape[0] // 2)
+        if sw >= hw - 2 or sh >= hh - 2:
+            continue
+        resized = cv2.resize(patch_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        rmask_b = cv2.resize(pmask.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
+        rmask = rmask_b.astype(np.uint8) * 255
+        res = cv2.matchTemplate(base_half, resized, cv2.TM_CCOEFF_NORMED, mask=rmask)
+        res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if max_val < 0.68:
+            continue
+        lx, ly = int(max_loc[0]), int(max_loc[1])
+        mae = _patch_bgr_mae(base_half, lx, ly, resized, rmask_b)
+        if mae > 45.0:
+            continue
+        tx = lx * 2.0 - float(px)
+        ty = ly * 2.0 - float(py)
+        if not _translation_dir_ok(tx, ty, expected_dir):
+            continue
+        comb = float(max_val) * (1.0 - mae / 140.0)
+        hits.append((comb, float(max_val), mae, tx, ty, px, py, patch_bgr, pmask))
+
+    if not hits:
+        return None
+
+    best_cluster: list[tuple[float, float, float, float, float, int, int, np.ndarray, np.ndarray]] = []
+    best_rank = (0, 0.0)
+    for h in hits:
+        cl = [x for x in hits if abs(x[3] - h[3]) <= 24.0 and abs(x[4] - h[4]) <= 24.0]
+        rank = (len(cl), sum(x[0] for x in cl))
+        if rank > best_rank:
+            best_rank = rank
+            best_cluster = cl
+
+    if len(best_cluster) < 2 and not (
+        len(best_cluster) == 1 and best_cluster[0][1] >= 0.84 and best_cluster[0][2] <= 35.0
+    ):
+        return None
+
+    wsum = sum(x[0] for x in best_cluster)
+    est_tx = sum(x[3] * x[0] for x in best_cluster) / wsum
+    est_ty = sum(x[4] * x[0] for x in best_cluster) / wsum
+
+    # Local +/-12px refinement at full 1.0x resolution
+    fine_hits: list[tuple[float, float, float]] = []
+    for _, _, _, _, _, px, py, patch_bgr, pmask in best_cluster:
+        ph, pw = patch_bgr.shape[:2]
+        lx0 = int(round(px + est_tx))
+        ly0 = int(round(py + est_ty))
+        wx0 = max(0, lx0 - 12)
+        wy0 = max(0, ly0 - 12)
+        wx1 = min(bw, lx0 + pw + 12)
+        wy1 = min(bh, ly0 + ph + 12)
+        if wx1 - wx0 < pw or wy1 - wy0 < ph:
+            continue
+        roi = base_bgr[wy0:wy1, wx0:wx1]
+        pmask_u8 = pmask.astype(np.uint8) * 255
+        res = cv2.matchTemplate(roi, patch_bgr, cv2.TM_CCOEFF_NORMED, mask=pmask_u8)
+        res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if max_val < 0.68:
+            continue
+        fx = wx0 + int(max_loc[0])
+        fy = wy0 + int(max_loc[1])
+        mae = _patch_bgr_mae(base_bgr, fx, fy, patch_bgr, pmask)
+        if mae > 45.0:
+            continue
+        tx = float(fx - px)
+        ty = float(fy - py)
+        if abs(tx - est_tx) <= 18.0 and abs(ty - est_ty) <= 18.0:
+            comb = float(max_val) * (1.0 - mae / 140.0)
+            fine_hits.append((comb, tx, ty))
+
+    if not fine_hits:
+        return (float(len(best_cluster)) + (wsum / len(best_cluster)), est_tx, est_ty)
+
+    fw = sum(x[0] for x in fine_hits)
+    fin_tx = sum(x[1] * x[0] for x in fine_hits) / fw
+    fin_ty = sum(x[2] * x[0] for x in fine_hits) / fw
+    return (float(len(best_cluster)) + max(x[0] for x in fine_hits), fin_tx, fin_ty)
+
+
+def stitch_same_scale_frames(
+    frames: list[np.ndarray],
+    directions: list[str | None] | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[TileTransform]]:
+    """Fast `scale = 1.0` translation stitcher for M-map scan tiles with row loop-closure."""
+    if not frames:
+        raise ValueError("没有可拼接的地图截图")
+    loaded = [crop_map_canvas(f) for f in frames]
+    crops = [item[0] for item in loaded]
+    masks = [item[1] for item in loaded]
+    n = len(crops)
+    if n == 1:
+        return crops[0].copy(), masks[0].copy(), [TileTransform(1.0, 0.0, 0.0)]
+
+    placed: dict[int, TileTransform] = {0: TileTransform(1.0, 0.0, 0.0)}
+    placed_order: list[int] = [0]
+
+    for k in range(1, n):
+        exp_dir = directions[k] if (directions and k < len(directions)) else None
+        prev_idx = placed_order[-1]
+        hit = _match_translation_pair(crops[prev_idx], crops[k], masks[k], expected_dir=exp_dir)
+        anchor_idx = prev_idx
+        if hit is None and exp_dir is not None:
+            hit = _match_translation_pair(crops[prev_idx], crops[k], masks[k], expected_dir=None)
+        if hit is None:
+            for alt_idx in reversed(placed_order[:-1][-3:]):
+                hit = _match_translation_pair(crops[alt_idx], crops[k], masks[k], expected_dir=None)
+                if hit is not None:
+                    anchor_idx = alt_idx
+                    break
+        if hit is None:
+            continue
+
+        sc0, rtx0, rty0 = hit
+        cand_tx = placed[anchor_idx].tx + rtx0
+        cand_ty = placed[anchor_idx].ty + rty0
+        estimates: list[tuple[float, float, float]] = [(sc0, cand_tx, cand_ty)]
+
+        ch, cw = crops[k].shape[:2]
+        nearby = [
+            (math.hypot(cand_tx - placed[j].tx, cand_ty - placed[j].ty), j)
+            for j in placed_order
+            if j != anchor_idx
+            and abs(cand_tx - placed[j].tx) <= cw * 0.85
+            and abs(cand_ty - placed[j].ty) <= ch * 0.85
+        ]
+        nearby.sort(key=lambda item: item[0])
+        for _, nb_idx in nearby[:2]:
+            nb_hit = _match_translation_pair(crops[nb_idx], crops[k], masks[k], expected_dir=None)
+            if nb_hit is None:
+                continue
+            nb_sc, nb_rtx, nb_rty = nb_hit
+            alt_tx = placed[nb_idx].tx + nb_rtx
+            alt_ty = placed[nb_idx].ty + nb_rty
+            if abs(alt_tx - cand_tx) <= 45.0 and abs(alt_ty - cand_ty) <= 45.0:
+                estimates.append((nb_sc, alt_tx, alt_ty))
+
+        w_tot = sum(e[0] for e in estimates)
+        fin_tx = sum(e[1] * e[0] for e in estimates) / w_tot
+        fin_ty = sum(e[2] * e[0] for e in estimates) / w_tot
+        placed[k] = TileTransform(1.0, fin_tx, fin_ty)
+        placed_order.append(k)
+
+    kept_crops = [crops[i] for i in placed_order]
+    kept_masks = [masks[i] for i in placed_order]
+    kept_tfs = [placed[i] for i in placed_order]
+    return _blend_tiles(kept_crops, kept_masks, kept_tfs)
+
+
 def stitch_map_frames(
     frames: list[np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray, list[TileTransform]]:
@@ -338,66 +598,8 @@ def stitch_map_frames(
         _, v_idx, v_tf = best_next
         transforms[v_idx] = v_tf
 
-    scales = sorted(tf.scale for tf in transforms.values())
-    median_scale = scales[len(scales) // 2]
-    norm_tfs = [
-        TileTransform(
-            scale=transforms[i].scale / median_scale,
-            tx=transforms[i].tx / median_scale,
-            ty=transforms[i].ty / median_scale,
-        )
-        for i in range(n)
-    ]
-
-    xs, ys = [], []
-    for crop, tf in zip(crops, norm_tfs):
-        ch, cw = crop.shape[:2]
-        xs.extend([tf.tx, tf.tx + cw * tf.scale])
-        ys.extend([tf.ty, tf.ty + ch * tf.scale])
-
-    pad = 24
-    min_x = min(xs) - pad
-    min_y = min(ys) - pad
-    pano_w = int(np.ceil(max(xs) - min_x + pad))
-    pano_h = int(np.ceil(max(ys) - min_y + pad))
-    final_tfs = [
-        TileTransform(scale=tf.scale, tx=tf.tx - min_x, ty=tf.ty - min_y)
-        for tf in norm_tfs
-    ]
-
-    ch0, cw0 = crops[0].shape[:2]
-    yy, xx = np.mgrid[0:ch0, 0:cw0]
-    dx = np.minimum(xx + 1, cw0 - xx).astype(np.float32) / (cw0 * 0.5)
-    dy = np.minimum(yy + 1, ch0 - yy).astype(np.float32) / (ch0 * 0.5)
-    base_weight = np.clip(np.minimum(dx, dy), 0.01, 1.0) ** 2
-
-    accum = np.zeros((pano_h, pano_w, 3), dtype=np.float32)
-    weight_sum = np.zeros((pano_h, pano_w), dtype=np.float32)
-
-    for crop, tmask, tf in zip(crops, masks, final_tfs):
-        ch, cw = crop.shape[:2]
-        dw = max(1, int(round(cw * tf.scale)))
-        dh = max(1, int(round(ch * tf.scale)))
-        interp = cv2.INTER_AREA if tf.scale < 1.0 else cv2.INTER_LINEAR
-        warped_img = cv2.resize(crop, (dw, dh), interpolation=interp).astype(np.float32)
-        warped_w = cv2.resize(base_weight * tmask.astype(np.float32), (dw, dh), interpolation=cv2.INTER_LINEAR)
-
-        ox, oy = int(round(tf.tx)), int(round(tf.ty))
-        x0, y0 = max(0, ox), max(0, oy)
-        x1, y1 = min(pano_w, ox + dw), min(pano_h, oy + dh)
-        if x1 <= x0 or y1 <= y0:
-            continue
-
-        sx0, sy0 = x0 - ox, y0 - oy
-        sx1, sy1 = sx0 + (x1 - x0), sy0 + (y1 - y0)
-        w_slice = warped_w[sy0:sy1, sx0:sx1]
-        accum[y0:y1, x0:x1] += warped_img[sy0:sy1, sx0:sx1] * w_slice[:, :, None]
-        weight_sum[y0:y1, x0:x1] += w_slice
-
-    valid_mask = weight_sum > 1e-4
-    pano = np.zeros((pano_h, pano_w, 3), dtype=np.uint8)
-    pano[valid_mask] = np.clip(accum[valid_mask] / weight_sum[valid_mask, None], 0, 255).astype(np.uint8)
-    return pano, valid_mask, final_tfs
+    tf_list = [transforms[i] for i in range(n)]
+    return _blend_tiles(crops, masks, tf_list)
 
 
 def preannotate_farmlands(pano: np.ndarray, valid_mask: np.ndarray) -> list[dict[str, Any]]:
