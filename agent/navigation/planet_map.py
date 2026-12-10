@@ -35,6 +35,25 @@ CROP_X1 = 1260
 CROP_Y0 = 16
 CROP_Y1 = 550
 
+# Tighter vignette-free stitch canvas (excludes top bar, bottom tabs, zoom slider, and dark edge vignette).
+STITCH_X0 = 160
+STITCH_X1 = 1120
+STITCH_Y0 = 78
+STITCH_Y1 = 480
+
+_DIR_TO_OVERLAP_REGION: dict[str, str] = {
+    "east": "left",
+    "west": "right",
+    "south": "top",
+    "north": "bottom",
+}
+_STEP_HINT_PX: dict[str, tuple[float, float]] = {
+    "east": (280.0, 0.0),
+    "west": (-280.0, 0.0),
+    "south": (0.0, 150.0),
+    "north": (0.0, -150.0),
+}
+
 COARSE_SCALES = [0.75 + 0.05 * i for i in range(11)]  # 0.75 .. 1.25
 REG_SCALES = [0.80 + 0.05 * i for i in range(9)]      # 0.80 .. 1.20
 DEFAULT_IMAGE_FILE = "planet_panorama.png"
@@ -111,6 +130,20 @@ def crop_map_canvas(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(norm[CROP_Y0:CROP_Y1, CROP_X0:CROP_X1]), mask
 
 
+def crop_map_stitch_canvas(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize an M-map screenshot to 1280x720 and crop the vignette-free center canvas."""
+    if frame is None or frame.ndim != 3:
+        raise ValueError("无效的地图图像帧")
+    norm = (
+        frame
+        if (frame.shape[0] == NORM_H and frame.shape[1] == NORM_W)
+        else cv2.resize(frame, (NORM_W, NORM_H), interpolation=cv2.INTER_AREA)
+    )
+    crop = np.ascontiguousarray(norm[STITCH_Y0:STITCH_Y1, STITCH_X0:STITCH_X1])
+    ch, cw = crop.shape[:2]
+    return crop, np.ones((ch, cw), dtype=bool)
+
+
 def _grad_mag(gray: np.ndarray) -> np.ndarray:
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
@@ -118,27 +151,50 @@ def _grad_mag(gray: np.ndarray) -> np.ndarray:
 
 
 def _extract_subpatches(
-    tile_bgr: np.ndarray, tile_mask: np.ndarray
+    tile_bgr: np.ndarray,
+    tile_mask: np.ndarray,
+    *,
+    region: str | None = None,
+    pw: int = 150,
+    ph: int = 100,
 ) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
-    """Extract textured 5x3 grid sub-patches covering inner and border regions."""
+    """Extract textured 5x3 grid sub-patches, optionally constrained to an overlap side."""
     h, w = tile_bgr.shape[:2]
+    pw = min(pw, max(32, w - 16))
+    ph = min(ph, max(32, h - 12))
     gray = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2GRAY)
-    pw, ph = 180, 120
-    xs = [int(round(12 + i * max(1, w - pw - 24) / 4.0)) for i in range(5)]
-    ys = [int(round(6 + j * max(1, h - ph - 12) / 2.0)) for j in range(3)]
+
+    x0, x1 = 12, max(12, w - pw - 12)
+    y0, y1 = 6, max(6, h - ph - 6)
+    if region == "left":
+        x0, x1 = 8, max(8, int(w * 0.62) - pw)
+    elif region == "right":
+        x0, x1 = max(8, int(w * 0.38)), max(8, w - pw - 8)
+    elif region == "top":
+        y0, y1 = 6, max(6, int(h * 0.65) - ph)
+    elif region == "bottom":
+        y0, y1 = max(6, int(h * 0.35)), max(6, h - ph - 6)
+
+    x1 = max(x0, min(w - pw, x1))
+    y1 = max(y0, min(h - ph, y1))
+    xs = [int(round(x0 + i * (x1 - x0) / 4.0)) for i in range(5)]
+    ys = [int(round(y0 + j * (y1 - y0) / 2.0)) for j in range(3)]
+
     grad = _grad_mag(gray)
     candidates: list[tuple[float, int, int, np.ndarray, np.ndarray]] = []
+    seen: set[tuple[int, int]] = set()
     for py in ys:
         for px in xs:
-            if px + pw > w or py + ph > h:
+            if (px, py) in seen or px + pw > w or py + ph > h:
                 continue
+            seen.add((px, py))
             pmask = tile_mask[py : py + ph, px : px + pw]
             if float(pmask.mean()) < 0.72:
                 continue
             patch_bgr = tile_bgr[py : py + ph, px : px + pw]
             p_std = float(gray[py : py + ph, px : px + pw][pmask].std())
             energy = float(grad[py : py + ph, px : px + pw][pmask].mean())
-            if energy >= 5.5 and p_std >= 14.0:
+            if energy >= 5.0 and p_std >= 12.0:
                 candidates.append((energy, px, py, patch_bgr, pmask))
     candidates.sort(key=lambda item: item[0], reverse=True)
     return [(px, py, patch_bgr, pmask) for _, px, py, patch_bgr, pmask in candidates]
@@ -341,7 +397,7 @@ def _blend_tiles(
             yy, xx = np.mgrid[0:ch, 0:cw]
             dx = np.minimum(xx + 1, cw - xx).astype(np.float32) / (cw * 0.5)
             dy = np.minimum(yy + 1, ch - yy).astype(np.float32) / (ch * 0.5)
-            base_weight = np.clip(np.minimum(dx, dy), 0.01, 1.0) ** 2
+            base_weight = np.clip(np.minimum(dx, dy), 0.01, 1.0) ** 4
             weight_cache[(ch, cw)] = base_weight
 
         dw = max(1, int(round(cw * tf.scale)))
@@ -372,13 +428,13 @@ def _blend_tiles(
 
 def _translation_dir_ok(tx: float, ty: float, expected_dir: str | None) -> bool:
     if expected_dir == "east":
-        return tx >= -40.0 and abs(ty) <= 180.0
+        return 15.0 <= tx <= 620.0 and abs(ty) <= 100.0
     if expected_dir == "west":
-        return tx <= 40.0 and abs(ty) <= 180.0
+        return -620.0 <= tx <= -15.0 and abs(ty) <= 100.0
     if expected_dir == "south":
-        return ty >= -40.0 and abs(tx) <= 180.0
+        return 15.0 <= ty <= 340.0 and abs(tx) <= 100.0
     if expected_dir == "north":
-        return ty <= 40.0 and abs(tx) <= 180.0
+        return -340.0 <= ty <= -15.0 and abs(tx) <= 100.0
     return True
 
 
@@ -388,14 +444,19 @@ def _match_translation_pair(
     mov_mask: np.ndarray,
     *,
     expected_dir: str | None = None,
+    base_half: np.ndarray | None = None,
 ) -> tuple[float, float, float] | None:
     """Fast `scale = 1.0` translation matcher `(score, tx, ty)` mapping `mov_bgr` into `base_bgr`."""
-    patches = _extract_subpatches(mov_bgr, mov_mask)[:8]
+    region = _DIR_TO_OVERLAP_REGION.get(expected_dir) if expected_dir else None
+    patches = _extract_subpatches(mov_bgr, mov_mask, region=region)[:6]
+    if not patches and region is not None:
+        patches = _extract_subpatches(mov_bgr, mov_mask, region=None)[:6]
     if not patches:
         return None
 
     bh, bw = base_bgr.shape[:2]
-    base_half = cv2.resize(base_bgr, (max(1, bw // 2), max(1, bh // 2)), interpolation=cv2.INTER_AREA)
+    if base_half is None:
+        base_half = cv2.resize(base_bgr, (max(1, bw // 2), max(1, bh // 2)), interpolation=cv2.INTER_AREA)
     hh, hw = base_half.shape[:2]
     hits: list[tuple[float, float, float, float, float, int, int, np.ndarray, np.ndarray]] = []
 
@@ -410,11 +471,11 @@ def _match_translation_pair(
         res = cv2.matchTemplate(base_half, resized, cv2.TM_CCOEFF_NORMED, mask=rmask)
         res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val < 0.68:
+        if max_val < 0.70:
             continue
         lx, ly = int(max_loc[0]), int(max_loc[1])
         mae = _patch_bgr_mae(base_half, lx, ly, resized, rmask_b)
-        if mae > 45.0:
+        if mae > 40.0:
             continue
         tx = lx * 2.0 - float(px)
         ty = ly * 2.0 - float(py)
@@ -429,14 +490,14 @@ def _match_translation_pair(
     best_cluster: list[tuple[float, float, float, float, float, int, int, np.ndarray, np.ndarray]] = []
     best_rank = (0, 0.0)
     for h in hits:
-        cl = [x for x in hits if abs(x[3] - h[3]) <= 24.0 and abs(x[4] - h[4]) <= 24.0]
+        cl = [x for x in hits if abs(x[3] - h[3]) <= 18.0 and abs(x[4] - h[4]) <= 18.0]
         rank = (len(cl), sum(x[0] for x in cl))
         if rank > best_rank:
             best_rank = rank
             best_cluster = cl
 
     if len(best_cluster) < 2 and not (
-        len(best_cluster) == 1 and best_cluster[0][1] >= 0.84 and best_cluster[0][2] <= 35.0
+        len(best_cluster) == 1 and best_cluster[0][1] >= 0.86 and best_cluster[0][2] <= 32.0
     ):
         return None
 
@@ -444,16 +505,16 @@ def _match_translation_pair(
     est_tx = sum(x[3] * x[0] for x in best_cluster) / wsum
     est_ty = sum(x[4] * x[0] for x in best_cluster) / wsum
 
-    # Local +/-12px refinement at full 1.0x resolution
+    # Local +/-10px refinement at full 1.0x resolution
     fine_hits: list[tuple[float, float, float]] = []
     for _, _, _, _, _, px, py, patch_bgr, pmask in best_cluster:
         ph, pw = patch_bgr.shape[:2]
         lx0 = int(round(px + est_tx))
         ly0 = int(round(py + est_ty))
-        wx0 = max(0, lx0 - 12)
-        wy0 = max(0, ly0 - 12)
-        wx1 = min(bw, lx0 + pw + 12)
-        wy1 = min(bh, ly0 + ph + 12)
+        wx0 = max(0, lx0 - 10)
+        wy0 = max(0, ly0 - 10)
+        wx1 = min(bw, lx0 + pw + 10)
+        wy1 = min(bh, ly0 + ph + 10)
         if wx1 - wx0 < pw or wy1 - wy0 < ph:
             continue
         roi = base_bgr[wy0:wy1, wx0:wx1]
@@ -461,16 +522,16 @@ def _match_translation_pair(
         res = cv2.matchTemplate(roi, patch_bgr, cv2.TM_CCOEFF_NORMED, mask=pmask_u8)
         res = np.where(np.isfinite(res) & (res <= 1.01), res, 0.0)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val < 0.68:
+        if max_val < 0.70:
             continue
         fx = wx0 + int(max_loc[0])
         fy = wy0 + int(max_loc[1])
         mae = _patch_bgr_mae(base_bgr, fx, fy, patch_bgr, pmask)
-        if mae > 45.0:
+        if mae > 40.0:
             continue
         tx = float(fx - px)
         ty = float(fy - py)
-        if abs(tx - est_tx) <= 18.0 and abs(ty - est_ty) <= 18.0:
+        if abs(tx - est_tx) <= 14.0 and abs(ty - est_ty) <= 14.0:
             comb = float(max_val) * (1.0 - mae / 140.0)
             fine_hits.append((comb, tx, ty))
 
@@ -487,10 +548,10 @@ def stitch_same_scale_frames(
     frames: list[np.ndarray],
     directions: list[str | None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[TileTransform]]:
-    """Fast `scale = 1.0` translation stitcher for M-map scan tiles with row loop-closure."""
+    """Fast vignette-free `scale = 1.0` translation stitcher with row loop-closure."""
     if not frames:
         raise ValueError("没有可拼接的地图截图")
-    loaded = [crop_map_canvas(f) for f in frames]
+    loaded = [crop_map_stitch_canvas(f) for f in frames]
     crops = [item[0] for item in loaded]
     masks = [item[1] for item in loaded]
     n = len(crops)
@@ -499,17 +560,37 @@ def stitch_same_scale_frames(
 
     placed: dict[int, TileTransform] = {0: TileTransform(1.0, 0.0, 0.0)}
     placed_order: list[int] = [0]
+    halves = [
+        cv2.resize(c, (max(1, c.shape[1] // 2), max(1, c.shape[0] // 2)), interpolation=cv2.INTER_AREA)
+        for c in crops
+    ]
 
     for k in range(1, n):
         exp_dir = directions[k] if (directions and k < len(directions)) else None
         prev_idx = placed_order[-1]
-        hit = _match_translation_pair(crops[prev_idx], crops[k], masks[k], expected_dir=exp_dir)
+        hit = _match_translation_pair(
+            crops[prev_idx], crops[k], masks[k], expected_dir=exp_dir, base_half=halves[prev_idx]
+        )
         anchor_idx = prev_idx
         if hit is None and exp_dir is not None:
-            hit = _match_translation_pair(crops[prev_idx], crops[k], masks[k], expected_dir=None)
+            hit = _match_translation_pair(
+                crops[prev_idx], crops[k], masks[k], expected_dir=None, base_half=halves[prev_idx]
+            )
         if hit is None:
-            for alt_idx in reversed(placed_order[:-1][-3:]):
-                hit = _match_translation_pair(crops[alt_idx], crops[k], masks[k], expected_dir=None)
+            hx, hy = _STEP_HINT_PX.get(exp_dir or "", (0.0, 0.0))
+            pred_tx = placed[prev_idx].tx + hx
+            pred_ty = placed[prev_idx].ty + hy
+            ch, cw = crops[k].shape[:2]
+            cands = [
+                (math.hypot(placed[j].tx - pred_tx, placed[j].ty - pred_ty), j)
+                for j in placed_order[:-1]
+                if math.hypot(placed[j].tx - pred_tx, placed[j].ty - pred_ty) <= max(cw, ch) * 1.4
+            ]
+            cands.sort(key=lambda item: item[0])
+            for _, alt_idx in cands[:5]:
+                hit = _match_translation_pair(
+                    crops[alt_idx], crops[k], masks[k], expected_dir=None, base_half=halves[alt_idx]
+                )
                 if hit is not None:
                     anchor_idx = alt_idx
                     break
@@ -530,14 +611,16 @@ def stitch_same_scale_frames(
             and abs(cand_ty - placed[j].ty) <= ch * 0.85
         ]
         nearby.sort(key=lambda item: item[0])
-        for _, nb_idx in nearby[:2]:
-            nb_hit = _match_translation_pair(crops[nb_idx], crops[k], masks[k], expected_dir=None)
+        for _, nb_idx in nearby[:1]:
+            nb_hit = _match_translation_pair(
+                crops[nb_idx], crops[k], masks[k], expected_dir=None, base_half=halves[nb_idx]
+            )
             if nb_hit is None:
                 continue
             nb_sc, nb_rtx, nb_rty = nb_hit
             alt_tx = placed[nb_idx].tx + nb_rtx
             alt_ty = placed[nb_idx].ty + nb_rty
-            if abs(alt_tx - cand_tx) <= 45.0 and abs(alt_ty - cand_ty) <= 45.0:
+            if abs(alt_tx - cand_tx) <= 35.0 and abs(alt_ty - cand_ty) <= 35.0:
                 estimates.append((nb_sc, alt_tx, alt_ty))
 
         w_tot = sum(e[0] for e in estimates)

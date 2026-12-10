@@ -923,6 +923,9 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
                 <p className="mt-1.5 max-w-md text-xs leading-relaxed text-text-secondary">
                   {t('planetWorkbench.emptyDesc')}
                 </p>
+                <p className="mt-2 max-w-lg rounded-md border border-border/70 bg-bg-secondary/80 px-2.5 py-1 font-mono text-[11px] text-text-secondary/90">
+                  {t('planetWorkbench.emptyPathHint', { dir: configDirLabel })}
+                </p>
               </div>
             )}
             <div className="pointer-events-none absolute bottom-3 left-3 rounded-md border border-border bg-bg-secondary/90 px-2.5 py-1 text-[11px] text-text-secondary">
