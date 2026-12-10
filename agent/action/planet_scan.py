@@ -1,6 +1,7 @@
 """Auto-scan & stitch M-map panorama task for 《星布谷地》(Petit Planet)."""
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 from maa.custom_action import CustomAction
@@ -15,6 +16,7 @@ from navigation.map_return import (
     is_star_sea_island,
 )
 from navigation.planet_map import (
+    DEFAULT_IMAGE_FILE,
     preannotate_farmlands,
     save_planet_map_package,
     stitch_same_scale_frames,
@@ -24,22 +26,23 @@ from task_control import TaskStopped
 
 
 DEFAULT_SCAN_PATTERN = "full_auto"
-_CORNER_MAX_SWIPES = 6
-_MAX_SCAN_ROWS = 6
-_MAX_SCAN_COLS = 7
+_CORNER_MAX_SWIPES = 7
+_MAX_SCAN_ROWS = 8
+_MAX_SCAN_COLS = 8
+_SETTLE_MAD_MAX = 0.8
 
 # Large swipes to reach top-left (NW) boundary quickly.
 _CORNER_SWIPES: dict[str, tuple[int, int, int, int]] = {
-    "north": (640, 175, 640, 485),
-    "west": (250, 310, 950, 310),
+    "north": (640, 185, 640, 475),
+    "west": (270, 310, 930, 310),
 }
 
-# Moderate pan swipes (~480px horizontal, ~220px vertical) keep ~55% overlap for 1:1 stitching.
+# Shorter pan swipes (~360px horizontal, ~170px vertical) keep ~65% overlap after vignette cropping.
 _PAN_SWIPES: dict[str, tuple[int, int, int, int]] = {
-    "north": (640, 210, 640, 430),
-    "south": (640, 430, 640, 210),
-    "west": (400, 310, 880, 310),
-    "east": (880, 310, 400, 310),
+    "north": (640, 235, 640, 405),
+    "south": (640, 405, 640, 235),
+    "west": (460, 310, 820, 310),
+    "east": (820, 310, 460, 310),
 }
 
 _PATTERNS: dict[str, tuple[str, ...]] = {
@@ -80,25 +83,63 @@ def _parse_bool(value: object, default: bool) -> bool:
     return default
 
 
+def _capture_settled(runtime: Runtime, *, max_checks: int = 4) -> np.ndarray | None:
+    """Wait until map panning inertia settles so adjacent frames match without motion blur."""
+    prev = runtime.capture()
+    if prev is None:
+        return None
+    sleep_fn = getattr(runtime, "sleep", None)
+    for _ in range(max_checks):
+        if getattr(runtime, "stopped", False):
+            return prev
+        if callable(sleep_fn):
+            sleep_fn(0.18)
+        curr = runtime.capture()
+        if curr is None:
+            return prev
+        if _viewport_mad(prev, curr) < _SETTLE_MAD_MAX:
+            return curr
+        prev = curr
+    return prev
+
+
+def _swipe_and_capture(runtime: Runtime, coords: tuple[int, int, int, int]) -> np.ndarray | None:
+    x1, y1, x2, y2 = coords
+    runtime.swipe(x1, y1, x2, y2, duration_ms=420, end_hold_ms=150, post_delay=0.35)
+    return _capture_settled(runtime)
+
+
+def _save_debug_tiles(frames: list[np.ndarray]) -> None:
+    tiles_dir = ROOT / "debug" / "planet_scan_tiles"
+    try:
+        tiles_dir.mkdir(parents=True, exist_ok=True)
+        for old in tiles_dir.glob("tile_*.png"):
+            old.unlink(missing_ok=True)
+        for idx, fr in enumerate(frames):
+            ok, buf = cv2.imencode(".png", fr)
+            if ok:
+                (tiles_dir / f"tile_{idx:02d}.png").write_bytes(buf.tobytes())
+    except Exception:
+        pass
+
+
 def _scan_full_auto(runtime: Runtime, initial_frame: np.ndarray) -> tuple[list[np.ndarray], list[str | None]]:
     """Seek the NW boundary until swipes stall, then snake-scan E/W rows until the S edge."""
     curr = initial_frame
 
     # Phase 1: move north until stopped by upper map boundary, then west until left boundary.
     for direction in ("north", "west"):
-        x1, y1, x2, y2 = _CORNER_SWIPES[direction]
         for _ in range(_CORNER_MAX_SWIPES):
             if runtime.stopped:
                 return [], []
-            runtime.swipe(x1, y1, x2, y2, duration_ms=340, end_hold_ms=90, post_delay=0.35)
-            nxt = runtime.capture()
+            nxt = _swipe_and_capture(runtime, _CORNER_SWIPES[direction])
             if nxt is None:
                 break
             if _viewport_mad(curr, nxt) < VIEWPORT_MOVE_MAD_MIN:
                 break
             curr = nxt
 
-    runtime.log("已定位到大地图西北角，开始逐行蛇形扫描全图...")
+    runtime.log("已定位到大地图西北角，开始逐行慢速蛇形扫描全图...")
     frames: list[np.ndarray] = [curr]
     directions: list[str | None] = [None]
 
@@ -107,12 +148,10 @@ def _scan_full_auto(runtime: Runtime, initial_frame: np.ndarray) -> tuple[list[n
         if runtime.stopped:
             break
         row_dir = "east" if (row % 2 == 0) else "west"
-        x1, y1, x2, y2 = _PAN_SWIPES[row_dir]
         for _ in range(_MAX_SCAN_COLS):
             if runtime.stopped:
                 break
-            runtime.swipe(x1, y1, x2, y2, duration_ms=340, end_hold_ms=90, post_delay=0.35)
-            nxt = runtime.capture()
+            nxt = _swipe_and_capture(runtime, _PAN_SWIPES[row_dir])
             if nxt is None or _viewport_mad(frames[-1], nxt) < VIEWPORT_MOVE_MAD_MIN:
                 break
             frames.append(nxt)
@@ -122,9 +161,7 @@ def _scan_full_auto(runtime: Runtime, initial_frame: np.ndarray) -> tuple[list[n
         if runtime.stopped or row >= _MAX_SCAN_ROWS - 1:
             break
 
-        sx1, sy1, sx2, sy2 = _PAN_SWIPES["south"]
-        runtime.swipe(sx1, sy1, sx2, sy2, duration_ms=340, end_hold_ms=90, post_delay=0.35)
-        south_fr = runtime.capture()
+        south_fr = _swipe_and_capture(runtime, _PAN_SWIPES["south"])
         if south_fr is None or _viewport_mad(frames[-1], south_fr) < VIEWPORT_MOVE_MAD_MIN:
             break
         frames.append(south_fr)
@@ -146,13 +183,10 @@ def _scan_fixed_pattern(
     for idx, direction in enumerate(steps):
         if runtime.stopped:
             return [], []
-        x1, y1, x2, y2 = _PAN_SWIPES[direction]
-        runtime.swipe(x1, y1, x2, y2, duration_ms=340, end_hold_ms=90, post_delay=0.35)
-        if idx in capture_steps:
-            fr = runtime.capture()
-            if fr is not None and _viewport_mad(frames[-1], fr) >= VIEWPORT_MOVE_MAD_MIN:
-                frames.append(fr)
-                directions.append(direction)
+        fr = _swipe_and_capture(runtime, _PAN_SWIPES[direction])
+        if idx in capture_steps and fr is not None and _viewport_mad(frames[-1], fr) >= VIEWPORT_MOVE_MAD_MIN:
+            frames.append(fr)
+            directions.append(direction)
 
     return frames, directions
 
@@ -178,13 +212,13 @@ def run_planet_scan(
     frames: list[np.ndarray] = []
     directions: list[str | None] = []
     try:
-        center_frame = runtime.capture()
+        center_frame = _capture_settled(runtime, max_checks=2)
         if center_frame is None:
             runtime.log("未能捕获初始大地图画面。")
             return False
 
         if pattern == "full_auto":
-            runtime.log("开始全局边界探索扫描：先寻找地图西北角，再蛇形覆盖全岛...")
+            runtime.log("开始全局边界探索扫描：先寻找地图西北角，再慢速蛇形覆盖全岛...")
             frames, directions = _scan_full_auto(runtime, center_frame)
         else:
             frames, directions = _scan_fixed_pattern(runtime, center_frame, pattern)
@@ -197,8 +231,9 @@ def run_planet_scan(
     if runtime.stopped or not frames:
         return False
 
-    runtime.log(f"已采集 {len(frames)} 张大地图截图，正在同尺度精确拼接全景并预标耕地...")
-    pano, valid_mask, _ = stitch_same_scale_frames(
+    _save_debug_tiles(frames)
+    runtime.log(f"已采集 {len(frames)} 张稳态大地图截图，正在去暗角同尺度拼接并预标耕地...")
+    pano, valid_mask, placed_tfs = stitch_same_scale_frames(
         frames, directions if pattern == "full_auto" else None
     )
     draft_zones = preannotate_farmlands(pano, valid_mask)
@@ -208,10 +243,11 @@ def run_planet_scan(
         draft_zones,
         preserve_existing=preserve_existing,
     )
+    pano_abs = (ROOT / "config" / DEFAULT_IMAGE_FILE).resolve()
     runtime.log(
-        f"星球全景图已生成（{pano.shape[1]}×{pano.shape[0]}），"
-        f"保存至 config/planet_panorama.png（当前标注 {saved['zones']} 个区域）。"
-        f"请点开顶部/工作台的「星球路线」核对并补充花田/林场/木桥路点。"
+        f"星球全景图已生成（{pano.shape[1]}×{pano.shape[0]}，成功拼合 {len(placed_tfs)}/{len(frames)} 张，"
+        f"当前标注 {saved['zones']} 个区域）。全景图保存位置：{pano_abs}"
+        f"（可在「星球路线」点击「导入全景图」直接选择此文件）。"
     )
     return True
 
