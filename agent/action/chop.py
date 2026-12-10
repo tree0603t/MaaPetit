@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
+
+import cv2
+import numpy as np
 
 from maa.custom_action import CustomAction
 
 from action.farming_common import (
     ensure_stamina,
     order_zones_nearest,
-    orient_north,
     parse_bool,
     parse_int,
     sweep_rectangle,
@@ -22,10 +25,12 @@ from daily.exploration import PICKUP_LABEL_HARVEST, PICKUP_LABEL_PICK, PickupDet
 from daily.runtime import ROOT, Runtime
 from food_vision import FoodVision
 from navigation.planet_map import (
+    PlanetZone,
     load_planet_map,
     locate_player_on_panorama,
     navigate_to_panorama_point,
     select_waypoint_route,
+    turn_camera_deg,
 )
 from registration import agent_action
 from task_control import TaskStopped
@@ -216,6 +221,180 @@ def run_auto_chop_loop(
     )
 
 
+# ---------------------------------------------------------------------------
+# Bump-and-chop: no tree recognition needed. Trees vary wildly (flowering, pine, fruit,
+# cactus) and give no on-screen prompt, so inside a grove we walk forward until the world
+# stops moving (blocked by something), swing, and treat a resulting [F] drop as proof that
+# it was a tree. No drop -> back off and try another heading.
+# ---------------------------------------------------------------------------
+BLOCKED_MOTION_THRESHOLD = 1.6
+BLOCKED_STILL_TICKS = 3
+WALK_TICK_SEC = 0.2
+
+
+def _world_motion(prev_bgr, cur_bgr) -> float:
+    """Mean frame difference of the scenery, ignoring the character who keeps animating in place."""
+    if prev_bgr is None or cur_bgr is None or prev_bgr.shape != cur_bgr.shape:
+        return 999.0
+    h, w = prev_bgr.shape[:2]
+    y0, y1, x0, x1 = int(h * 0.12), int(h * 0.88), int(w * 0.06), int(w * 0.94)
+    a = cv2.cvtColor(cv2.resize(prev_bgr[y0:y1, x0:x1], None, fx=0.25, fy=0.25), cv2.COLOR_BGR2GRAY)
+    b = cv2.cvtColor(cv2.resize(cur_bgr[y0:y1, x0:x1], None, fx=0.25, fy=0.25), cv2.COLOR_BGR2GRAY)
+    diff = cv2.absdiff(a, b).astype(np.float32)
+    mask = np.ones_like(diff, dtype=bool)
+    ch, cw = diff.shape
+    # Character sits around the horizontal centre, from the upper third down to the bottom edge.
+    mask[int(ch * 0.22) :, int(cw * 0.36) : int(cw * 0.64)] = False
+    return float(diff[mask].mean())
+
+
+def _walk_until_blocked(runtime: Runtime, adapter, *, max_sec: float, slow_walk: bool) -> bool:
+    """Hold forward until the scenery stops moving (blocked) or `max_sec` passes."""
+    slow_binding = adapter.bindings.get("slow_walk") if slow_walk else None
+    prev = runtime.capture()
+    still = 0
+    elapsed = 0.0
+    blocked = False
+    if slow_binding is not None:
+        adapter._down(slow_binding)
+    adapter.key_down("forward")
+    try:
+        while elapsed < max_sec and not runtime.stopped:
+            adapter.wait(WALK_TICK_SEC)
+            elapsed += WALK_TICK_SEC
+            cur = runtime.capture()
+            if _world_motion(prev, cur) < BLOCKED_MOTION_THRESHOLD:
+                still += 1
+                if still >= BLOCKED_STILL_TICKS and elapsed >= 0.6:
+                    blocked = True
+                    break
+            else:
+                still = 0
+            prev = cur
+    finally:
+        adapter.key_up("forward")
+        if slow_binding is not None:
+            adapter._up(slow_binding)
+    runtime.sleep(0.1)
+    return blocked
+
+
+def _collect_drops(runtime: Runtime, detector, *, cooldown_sec: float, max_pickups: int) -> int:
+    if detector is None or not detector.ready:
+        return 0
+    picked = 0
+    for _ in range(max_pickups):
+        if runtime.stopped:
+            break
+        if detector.detect(runtime.capture(), runtime=runtime) is None:
+            break
+        if not runtime.press_key("interact", post_delay=cooldown_sec):
+            break
+        picked += 1
+    return picked
+
+
+def _bump_chop_zone(
+    runtime: Runtime,
+    adapter,
+    food_vision,
+    detector,
+    zone: PlanetZone,
+    pano_bgr,
+    *,
+    player_name: str | None,
+    swings_per_spot: int,
+    swing_interval_sec: float,
+    auto_eat: bool,
+    slow_walk: bool,
+    pickup_cooldown_sec: float,
+    max_pickups_per_spot: int,
+    time_budget_sec: float,
+    counters: dict[str, int],
+) -> tuple[str, str | None]:
+    """Chop inside one grove by bumping into trees. Returns `(stop_reason, player_name)`."""
+    deadline = time.monotonic() + time_budget_sec
+    misses_in_row = 0
+    trees_since_check = 0
+    turn_sign = 1
+
+    while time.monotonic() < deadline:
+        if runtime.stopped:
+            return "manual_stop", player_name
+        ok, eats, reason = ensure_stamina(runtime, food_vision, auto_eat=auto_eat, task_label="自动砍树")
+        counters["eats"] += eats
+        if not ok:
+            return reason or "low_stamina", player_name
+
+        # Leave nothing on the ground from the previous tree before moving on.
+        counters["pickups"] += _collect_drops(
+            runtime, detector, cooldown_sec=pickup_cooldown_sec, max_pickups=max_pickups_per_spot
+        )
+
+        blocked = _walk_until_blocked(runtime, adapter, max_sec=2.4, slow_walk=slow_walk)
+        if runtime.stopped:
+            return "manual_stop", player_name
+        counters["spots"] += 1
+
+        if not blocked:
+            misses_in_row += 1
+            turn_camera_deg(runtime, 55.0 * turn_sign)
+        else:
+            tree_drops = 0
+            for round_idx in range(4):
+                for _ in range(swings_per_spot):
+                    if runtime.stopped:
+                        return "manual_stop", player_name
+                    if not runtime.press_key("primary_action", post_delay=swing_interval_sec):
+                        return "input_failed", player_name
+                    counters["swings"] += 1
+                got = _collect_drops(
+                    runtime, detector, cooldown_sec=pickup_cooldown_sec, max_pickups=max_pickups_per_spot
+                )
+                tree_drops += got
+                # Give a silent first round one more try (some trees may need several hits);
+                # afterwards stop as soon as a round yields nothing.
+                if got == 0 and (round_idx >= 1 or tree_drops > 0):
+                    break
+            counters["pickups"] += tree_drops
+            if tree_drops > 0:
+                counters["trees"] += 1
+                trees_since_check += 1
+                misses_in_row = 0
+                runtime.log(f"砍到第 {counters['trees']} 棵树（本棵拾取 {tree_drops} 次）。")
+            else:
+                misses_in_row += 1
+                runtime.log("前方被挡住但没有掉落物，判定不是树，换个方向。")
+            adapter.hold("backward", 0.35)
+            turn_camera_deg(runtime, 70.0 * turn_sign)
+
+        if misses_in_row and misses_in_row % 4 == 0:
+            turn_sign = -turn_sign
+
+        # Periodically make sure we are still inside the grove; walk back to its centre if not.
+        if trees_since_check >= 4 or misses_in_row >= 6:
+            trees_since_check = 0
+            loc = locate_player_on_panorama(runtime, pano_bgr, player_name=player_name, close_on_finish=True)
+            player_name = loc.get("player_name") or player_name
+            xy = loc.get("xy")
+            margin = 40.0
+            outside = xy is None or not (
+                zone.x - margin <= xy[0] <= zone.x + zone.w + margin
+                and zone.y - margin <= xy[1] <= zone.y + zone.h + margin
+            )
+            if outside:
+                runtime.log(f"已离开「{zone.name}」，返回林区中心。")
+                ok_nav, player_name = navigate_to_panorama_point(
+                    runtime, adapter, pano_bgr, zone.center, player_name=player_name
+                )
+                if not ok_nav:
+                    return "left_zone", player_name
+            if misses_in_row >= 6:
+                misses_in_row = 0
+
+    return "completed", player_name
+
+
 def run_planet_map_chop(
     runtime: Runtime,
     *,
@@ -318,37 +497,29 @@ def run_planet_map_chop(
                 runtime.log(f"未能到达「{zone.name}」，跳过该林区继续下一片。")
                 continue
 
-            player_name = orient_north(runtime, map_data.pano_bgr, player_name)
-            zone_rows = max(1, min(10, int(round(zone.w / max(12.0, px_per_spot)))))
-            zone_cols = max(1, min(10, int(round(zone.h / max(12.0, px_per_spot)))))
-            runtime.log(f"进入「{zone.name}」开始砍伐（估算 {zone_rows}×{zone_cols} 点）...")
-
-            zone_counters = {"swings": 0, "pickups": 0, "eats": 0}
-            zs, z_reason = sweep_rectangle(
+            area_spots = max(1.0, (zone.w * zone.h) / max(144.0, px_per_spot * px_per_spot))
+            budget = max(45.0, min(300.0, area_spots * 10.0))
+            runtime.log(f"进入「{zone.name}」开始撞树砍伐（本片最多 {budget:.0f} 秒）...")
+            zone_counters = {"swings": 0, "pickups": 0, "eats": 0, "spots": 0, "trees": 0}
+            z_reason, player_name = _bump_chop_zone(
                 runtime,
                 adapter,
-                rows=zone_rows,
-                cols=zone_cols,
-                step_sec=step_ms / 1000.0,
-                row_step_sec=row_step_ms / 1000.0,
-                shift_key="right",
+                fv,
+                det,
+                zone,
+                map_data.pano_bgr,
+                player_name=player_name,
+                swings_per_spot=swings_per_spot,
+                swing_interval_sec=swing_interval_ms / 1000.0,
+                auto_eat=auto_eat,
                 slow_walk=slow_walk,
-                on_cell=lambda bs=swings, bp=pickups, c=zone_counters: _chop_spot(
-                    runtime,
-                    fv,
-                    det,
-                    swings_per_spot=swings_per_spot,
-                    swing_interval_sec=swing_interval_ms / 1000.0,
-                    auto_pickup=auto_pickup,
-                    auto_eat=auto_eat,
-                    pickup_cooldown_sec=pickup_cooldown_ms / 1000.0,
-                    max_pickups_per_spot=max_pickups_per_spot,
-                    counters=c,
-                    base_swings=bs,
-                    base_pickups=bp,
-                ),
+                pickup_cooldown_sec=pickup_cooldown_ms / 1000.0,
+                max_pickups_per_spot=max_pickups_per_spot,
+                time_budget_sec=budget,
+                counters=zone_counters,
             )
-            spots_visited += zs
+            runtime.log(f"「{zone.name}」结束：砍到 {zone_counters['trees']} 棵树，挥斧 {zone_counters['swings']} 次。")
+            spots_visited += zone_counters["spots"]
             swings += zone_counters["swings"]
             pickups += zone_counters["pickups"]
             eats += zone_counters["eats"]
