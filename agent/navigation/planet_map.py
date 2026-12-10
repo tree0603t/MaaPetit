@@ -856,10 +856,140 @@ def load_planet_map(config_dir: Path) -> PlanetMapData | None:
     )
 
 
+def _registration_patches(
+    tile_bgr: np.ndarray,
+    tile_mask: np.ndarray,
+    *,
+    pw: int = 150,
+    ph: int = 100,
+    max_patches: int = 12,
+) -> list[tuple[int, int, np.ndarray]]:
+    """Pick textured patches lying fully inside the valid mask (so matching needs no mask)."""
+    h, w = tile_bgr.shape[:2]
+    if w <= pw + 24 or h <= ph + 12:
+        return []
+    gray = cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2GRAY)
+    grad = _grad_mag(gray)
+    scored: list[tuple[float, int, int, np.ndarray]] = []
+    for py in np.linspace(6, h - ph - 6, 4).astype(int):
+        for px in np.linspace(12, w - pw - 12, 6).astype(int):
+            if not tile_mask[py : py + ph, px : px + pw].all():
+                continue
+            energy = float(grad[py : py + ph, px : px + pw].mean())
+            if energy >= 5.0 and float(gray[py : py + ph, px : px + pw].std()) >= 12.0:
+                scored.append((energy, int(px), int(py), tile_bgr[py : py + ph, px : px + pw]))
+    scored.sort(key=lambda item: -item[0])
+    return [(px, py, patch) for _, px, py, patch in scored[:max_patches]]
+
+
+def _match_live_frame(
+    base_bgr: np.ndarray,
+    mov_bgr: np.ndarray,
+    mov_mask: np.ndarray,
+    *,
+    scales: list[float],
+    coarse_div: int = 4,
+) -> tuple[float, float, float, float] | None:
+    """Fast `(score, scale, tx, ty)` registration of a live M-map crop onto the panorama.
+
+    Unmasked TM_CCOEFF_NORMED (FFT-accelerated) on a 1/4 panorama for the coarse consensus,
+    then full-resolution refinement restricted to small windows around each predicted patch.
+    Roughly 40x faster than `_match_tile_pair`, which stays in use for offline stitching.
+    """
+    patches = _registration_patches(mov_bgr, mov_mask)
+    if len(patches) < 2:
+        return None
+    small = cv2.resize(
+        base_bgr,
+        (max(1, base_bgr.shape[1] // coarse_div), max(1, base_bgr.shape[0] // coarse_div)),
+        interpolation=cv2.INTER_AREA,
+    )
+
+    hits: list[tuple[float, float, float, float, int, int]] = []
+    for scale in scales:
+        for px, py, patch in patches:
+            sw = int(round(patch.shape[1] * scale / coarse_div))
+            sh = int(round(patch.shape[0] * scale / coarse_div))
+            if sw < 12 or sh < 12 or sw >= small.shape[1] - 2 or sh >= small.shape[0] - 2:
+                continue
+            tpl = cv2.resize(patch, (sw, sh), interpolation=cv2.INTER_AREA)
+            _, max_val, _, max_loc = cv2.minMaxLoc(cv2.matchTemplate(small, tpl, cv2.TM_CCOEFF_NORMED))
+            if max_val < 0.55:
+                continue
+            hits.append(
+                (
+                    float(max_val),
+                    scale,
+                    max_loc[0] * coarse_div - px * scale,
+                    max_loc[1] * coarse_div - py * scale,
+                    px,
+                    py,
+                )
+            )
+    if not hits:
+        return None
+
+    best: list[tuple[float, float, float, float, int, int]] = []
+    best_rank = (0, 0.0)
+    for ref in hits:
+        per_patch: dict[tuple[int, int], tuple[float, float, float, float, int, int]] = {}
+        for x in hits:
+            if abs(x[1] - ref[1]) <= 0.06 and abs(x[2] - ref[2]) <= 24.0 and abs(x[3] - ref[3]) <= 24.0:
+                key = (x[4], x[5])
+                if key not in per_patch or x[0] > per_patch[key][0]:
+                    per_patch[key] = x
+        cluster = list(per_patch.values())
+        rank = (len(cluster), sum(x[0] for x in cluster))
+        if rank > best_rank:
+            best_rank, best = rank, cluster
+    # At least 3 independent patches must agree; a single strong hit is not trusted for navigation.
+    if len(best) < 3:
+        return None
+
+    wsum = sum(x[0] for x in best)
+    est_s = sum(x[1] * x[0] for x in best) / wsum
+    est_tx = sum(x[2] * x[0] for x in best) / wsum
+    est_ty = sum(x[3] * x[0] for x in best) / wsum
+
+    margin = 2 * coarse_div + 8
+    keys = {(x[4], x[5]) for x in best}
+    fine: list[tuple[float, float, float, float]] = []
+    for scale in [round(est_s + 0.01 * d, 3) for d in range(-3, 4)]:
+        for px, py, patch in patches:
+            if (px, py) not in keys:
+                continue
+            sw = int(round(patch.shape[1] * scale))
+            sh = int(round(patch.shape[0] * scale))
+            tpl = cv2.resize(patch, (sw, sh), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+            cx, cy = int(est_tx + px * scale), int(est_ty + py * scale)
+            x0, y0 = max(0, cx - margin), max(0, cy - margin)
+            x1 = min(base_bgr.shape[1], cx + sw + margin)
+            y1 = min(base_bgr.shape[0], cy + sh + margin)
+            roi = base_bgr[y0:y1, x0:x1]
+            if roi.shape[0] < sh or roi.shape[1] < sw:
+                continue
+            _, max_val, _, max_loc = cv2.minMaxLoc(cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED))
+            if max_val < 0.60:
+                continue
+            fine.append((float(max_val), scale, x0 + max_loc[0] - px * scale, y0 + max_loc[1] - py * scale))
+
+    if not fine:
+        return (len(best) + best_rank[1] / len(best), est_s, est_tx, est_ty)
+    top = max(x[0] for x in fine)
+    sel = [x for x in fine if x[0] >= top - 0.05]
+    fw = sum(x[0] for x in sel)
+    return (
+        len(best) + top,
+        sum(x[1] * x[0] for x in sel) / fw,
+        sum(x[2] * x[0] for x in sel) / fw,
+        sum(x[3] * x[0] for x in sel) / fw,
+    )
+
+
 def register_map_frame_to_panorama(map_frame: np.ndarray, pano_bgr: np.ndarray) -> TileTransform | None:
-    """Register a live 1280x720 M-map frame onto `pano_bgr`."""
+    """Register a live 1280x720 M-map frame onto `pano_bgr` (fast path, ~1-3 s)."""
     crop_bgr, crop_mask = crop_map_canvas(map_frame)
-    hit = _match_tile_pair(pano_bgr, crop_bgr, crop_mask, scales=REG_SCALES)
+    hit = _match_live_frame(pano_bgr, crop_bgr, crop_mask, scales=REG_SCALES)
     if hit is None:
         return None
     _, scale, tx, ty = hit
@@ -984,23 +1114,54 @@ def navigate_to_panorama_point(
     player_name: str | None = None,
     arrive_radius_px: float = 28.0,
     px_per_sec: float = 48.0,
-    max_rechecks: int = 5,
+    max_rechecks: int | None = None,
     max_leg_sec: float = 4.0,
 ) -> tuple[bool, str | None]:
-    """Closed-loop walk toward `target_xy` on the panorama using M-map re-localization."""
+    """Closed-loop walk toward `target_xy` on the panorama using M-map re-localization.
+
+    `max_rechecks=None` sizes the leg budget from the first measured distance, so far-away
+    targets are reachable instead of silently giving up after a fixed number of short legs.
+    """
     cur_name = player_name
-    for attempt in range(max_rechecks):
+    leg_budget = max_rechecks if max_rechecks is not None else 5
+    budget_sized = max_rechecks is not None
+    locate_failures = 0
+    best_dist = float("inf")
+    no_progress_legs = 0
+    attempt = 0
+    while attempt < leg_budget:
         if getattr(runtime, "stopped", False):
             return (False, cur_name)
         loc = locate_player_on_panorama(runtime, pano_bgr, player_name=cur_name, close_on_finish=True)
         cur_name = loc.get("player_name") or cur_name
         if not loc.get("found") or loc.get("xy") is None:
-            return (False, cur_name)
+            locate_failures += 1
+            if locate_failures >= 2:
+                return (False, cur_name)
+            continue
+        locate_failures = 0
 
         px, py = loc["xy"]
         dist = math.hypot(target_xy[0] - px, target_xy[1] - py)
+        if not budget_sized:
+            leg_px = max(15.0, px_per_sec) * max_leg_sec
+            leg_budget = max(5, min(30, int(math.ceil(dist / leg_px)) + 4))
+            budget_sized = True
         if dist <= arrive_radius_px:
             return (True, cur_name)
+        # Abort when three consecutive legs fail to get meaningfully closer (blocked by terrain).
+        if dist < best_dist - 12.0:
+            best_dist = dist
+            no_progress_legs = 0
+        else:
+            no_progress_legs += 1
+            if no_progress_legs >= 3:
+                if hasattr(runtime, "log"):
+                    runtime.log(f"连续 3 段路程没有靠近目标（剩余约 {dist:.0f}px），可能被地形阻挡。")
+                return (False, cur_name)
+        if hasattr(runtime, "log"):
+            runtime.log(f"寻路第 {attempt + 1}/{leg_budget} 段：距离目标约 {dist:.0f}px。")
+        attempt += 1
 
         bearing_deg = math.degrees(math.atan2(target_xy[0] - px, -(target_xy[1] - py))) % 360.0
         heading = loc.get("heading_deg")
