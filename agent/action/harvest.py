@@ -6,17 +6,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 from maa.custom_action import CustomAction
 
+from action.farming_common import (
+    order_zones_nearest,
+    orient_north,
+    parse_bool,
+    parse_int,
+    sweep_rectangle,
+)
 from client_config import parse_custom_param
 from daily.exploration import PICKUP_LABEL_HARVEST, PICKUP_LABEL_PICK, PickupDetector
 from daily.runtime import ROOT, Runtime
-from navigation.controller import relative_camera
-from navigation.map_return import YAW_PX_PER_DEG, _shortest_signed_angle_deg
 from navigation.planet_map import (
-    PlanetZone,
     load_planet_map,
     locate_player_on_panorama,
     navigate_to_panorama_point,
@@ -35,39 +38,6 @@ DEFAULT_DIRECTION = "right"
 DEFAULT_HARVEST_COOLDOWN_MS = 350
 DEFAULT_MAX_PRESSES_PER_CELL = 5
 DEFAULT_PX_PER_CELL = 28.0
-SETTLE_DELAY_SEC = 0.12
-
-
-def _parse_int(value: object, default: int, lo: int, hi: int) -> int:
-    if value is None or isinstance(value, bool):
-        return default
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return default
-        try:
-            parsed = int(float(stripped))
-        except ValueError:
-            return default
-    elif isinstance(value, (int, float)):
-        parsed = int(value)
-    else:
-        return default
-    return max(lo, min(hi, parsed))
-
-
-def _parse_bool(value: object, default: bool) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in {"1", "true", "yes", "on"}:
-            return True
-        if norm in {"0", "false", "no", "off"}:
-            return False
-    return default
 
 
 @dataclass(frozen=True)
@@ -88,7 +58,7 @@ def _build_detector(also_pickup: bool) -> PickupDetector:
     return PickupDetector(exact_labels=exact_labels)
 
 
-def _sweep_rectangle(
+def _harvest_sweep(
     runtime: Runtime,
     adapter,
     detector: PickupDetector,
@@ -103,72 +73,38 @@ def _sweep_rectangle(
     max_presses_per_cell: int,
     total_harvests_so_far: int = 0,
 ) -> tuple[int, int, str]:
-    """Run a fixed-camera snake sweep across `rows` strips of `cols` cells."""
-    cells_visited = 0
-    harvests = 0
-    stop_reason = "completed"
+    """Snake-sweep a rectangle and press interact on every harvest/pickup prompt found."""
+    counters = {"harvests": 0}
 
-    def _harvest_here() -> None:
-        nonlocal harvests
+    def _harvest_here() -> tuple[bool, str | None]:
         for _ in range(max_presses_per_cell):
             if runtime.stopped:
-                return
-            frame = runtime.capture()
-            hit = detector.detect(frame, runtime=runtime)
+                return False, "manual_stop"
+            hit = detector.detect(runtime.capture(), runtime=runtime)
             if hit is None:
                 break
             if runtime.stopped:
-                return
-            if runtime.press_key("interact", post_delay=harvest_cooldown_sec):
-                harvests += 1
-                total = total_harvests_so_far + harvests
-                if total == 1 or total % 10 == 0:
-                    runtime.log(f"自动收获已触发 {total} 次（{hit.label} / {hit.kind}）。")
-            else:
+                return False, "manual_stop"
+            if not runtime.press_key("interact", post_delay=harvest_cooldown_sec):
                 break
+            counters["harvests"] += 1
+            total = total_harvests_so_far + counters["harvests"]
+            if total == 1 or total % 10 == 0:
+                runtime.log(f"自动收获已触发 {total} 次（{hit.label} / {hit.kind}）。")
+        return True, None
 
-    def _step_move(move_key: str, duration_sec: float) -> None:
-        if slow_walk:
-            slow_binding = adapter.bindings.get("slow_walk")
-            adapter._down(slow_binding)
-            try:
-                adapter.hold(move_key, duration_sec)
-            finally:
-                adapter._up(slow_binding)
-        else:
-            adapter.hold(move_key, duration_sec)
-        runtime.sleep(SETTLE_DELAY_SEC)
-
-    for row_idx in range(rows):
-        if runtime.stopped:
-            stop_reason = "manual_stop"
-            break
-        sweep_key = "forward" if (row_idx % 2 == 0) else "backward"
-
-        _harvest_here()
-        cells_visited += 1
-
-        for _col_idx in range(1, cols):
-            if runtime.stopped:
-                stop_reason = "manual_stop"
-                break
-            _step_move(sweep_key, step_sec)
-            if runtime.stopped:
-                stop_reason = "manual_stop"
-                break
-            _harvest_here()
-            cells_visited += 1
-
-        if runtime.stopped:
-            stop_reason = "manual_stop"
-            break
-
-        if row_idx < rows - 1:
-            _step_move(shift_key, row_step_sec)
-
-    if runtime.stopped and stop_reason == "completed":
-        stop_reason = "manual_stop"
-    return cells_visited, harvests, stop_reason
+    cells_visited, stop_reason = sweep_rectangle(
+        runtime,
+        adapter,
+        rows=rows,
+        cols=cols,
+        step_sec=step_sec,
+        row_step_sec=row_step_sec,
+        shift_key=shift_key,
+        slow_walk=slow_walk,
+        on_cell=_harvest_here,
+    )
+    return cells_visited, counters["harvests"], stop_reason
 
 
 def run_auto_harvest_loop(
@@ -209,7 +145,7 @@ def run_auto_harvest_loop(
     )
 
     try:
-        cells_visited, harvests, stop_reason = _sweep_rectangle(
+        cells_visited, harvests, stop_reason = _harvest_sweep(
             runtime,
             adapter,
             detector,
@@ -238,19 +174,6 @@ def run_auto_harvest_loop(
         harvests=harvests,
         stop_reason=stop_reason,
     )
-
-
-def _orient_north(runtime: Runtime, pano_bgr, player_name: str | None) -> str | None:
-    """Align camera heading toward map north (0 deg) before starting a local grid sweep."""
-    loc = locate_player_on_panorama(runtime, pano_bgr, player_name=player_name, close_on_finish=True)
-    updated_name = loc.get("player_name") or player_name
-    heading = loc.get("heading_deg")
-    if heading is not None:
-        delta = _shortest_signed_angle_deg(0.0, float(heading))
-        if abs(delta) >= 6.0:
-            relative_camera(runtime.controller, int(round(delta * YAW_PX_PER_DEG)), 0)
-            runtime.sleep(0.14)
-    return updated_name
 
 
 def run_planet_map_harvest(
@@ -314,15 +237,7 @@ def run_planet_map_harvest(
                 stop_reason=str(loc0.get("reason") or "locate_failed"),
             )
 
-        cur_xy: tuple[float, float] = loc0["xy"]
-        remaining = list(harvest_zones)
-        ordered: list[PlanetZone] = []
-        while remaining:
-            nxt = min(remaining, key=lambda z: math.hypot(z.center[0] - cur_xy[0], z.center[1] - cur_xy[1]))
-            remaining.remove(nxt)
-            ordered.append(nxt)
-            cur_xy = nxt.center
-
+        ordered = order_zones_nearest(harvest_zones, loc0["xy"])
         cur_xy = loc0["xy"]
         runtime.log(f"自动收获（地图标注模式）已启动：共 {len(ordered)} 块收获区。")
 
@@ -359,12 +274,12 @@ def run_planet_map_harvest(
                 runtime.log(f"未能到达「{zone.name}」，跳过该区域继续下一块。")
                 continue
 
-            player_name = _orient_north(runtime, map_data.pano_bgr, player_name)
+            player_name = orient_north(runtime, map_data.pano_bgr, player_name)
             zone_rows = max(1, min(12, int(round(zone.w / max(10.0, px_per_cell)))))
             zone_cols = max(1, min(12, int(round(zone.h / max(10.0, px_per_cell)))))
             runtime.log(f"进入「{zone.name}」开始局部细扫（估算 {zone_rows}×{zone_cols} 格）...")
 
-            zc, zh, z_reason = _sweep_rectangle(
+            zc, zh, z_reason = _harvest_sweep(
                 runtime,
                 adapter,
                 detector,
@@ -415,21 +330,21 @@ class AutoHarvestAction(CustomAction):
     def run(self, context, argv):
         params = parse_custom_param(getattr(argv, "custom_action_param", None), "自动收获参数")
         mode = str(params.get("mode", DEFAULT_MODE) or DEFAULT_MODE).strip().lower()
-        step_ms = _parse_int(params.get("step_ms"), DEFAULT_STEP_MS, 100, 2000)
-        row_step_ms = _parse_int(params.get("row_step_ms"), DEFAULT_ROW_STEP_MS, 100, 2000)
-        also_pickup = _parse_bool(params.get("also_pickup"), True)
-        slow_walk = _parse_bool(params.get("slow_walk"), False)
-        harvest_cooldown_ms = _parse_int(
+        step_ms = parse_int(params.get("step_ms"), DEFAULT_STEP_MS, 100, 2000)
+        row_step_ms = parse_int(params.get("row_step_ms"), DEFAULT_ROW_STEP_MS, 100, 2000)
+        also_pickup = parse_bool(params.get("also_pickup"), True)
+        slow_walk = parse_bool(params.get("slow_walk"), False)
+        harvest_cooldown_ms = parse_int(
             params.get("harvest_cooldown_ms"), DEFAULT_HARVEST_COOLDOWN_MS, 100, 1500
         )
-        max_presses_per_cell = _parse_int(
+        max_presses_per_cell = parse_int(
             params.get("max_presses_per_cell"), DEFAULT_MAX_PRESSES_PER_CELL, 1, 12
         )
 
         runtime = Runtime(context)
         if mode == "grid":
-            rows = _parse_int(params.get("rows"), DEFAULT_ROWS, 1, 30)
-            cols = _parse_int(params.get("cols"), DEFAULT_COLS, 1, 30)
+            rows = parse_int(params.get("rows"), DEFAULT_ROWS, 1, 30)
+            cols = parse_int(params.get("cols"), DEFAULT_COLS, 1, 30)
             direction = str(params.get("direction", DEFAULT_DIRECTION) or DEFAULT_DIRECTION).strip().lower()
             if direction not in {"left", "right"}:
                 direction = DEFAULT_DIRECTION
@@ -446,7 +361,7 @@ class AutoHarvestAction(CustomAction):
                 max_presses_per_cell=max_presses_per_cell,
             )
         else:
-            px_per_cell = float(_parse_int(params.get("px_per_cell"), int(DEFAULT_PX_PER_CELL), 12, 80))
+            px_per_cell = float(parse_int(params.get("px_per_cell"), int(DEFAULT_PX_PER_CELL), 12, 80))
             result = run_planet_map_harvest(
                 runtime,
                 step_ms=step_ms,
