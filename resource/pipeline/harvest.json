@@ -68,5 +68,17 @@
       "px_per_spot": 36
     },
     "timeout": 900000
+  },
+  "MaaPetit_CaptureTreeSamples": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.capture_tree_samples",
+    "custom_action_param": {
+      "interval_ms": 1500,
+      "max_frames": 400,
+      "duration_min": 15,
+      "min_change": 6
+    },
+    "timeout": 7500000
   }
 }

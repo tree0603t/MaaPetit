@@ -34,6 +34,7 @@ import agent.action.game_key
 import agent.action.harvest
 import agent.action.planet_scan
 import agent.action.start_game
+import agent.action.tree_capture
 import agent.action.water
 import agent.recognition.ui_template
 

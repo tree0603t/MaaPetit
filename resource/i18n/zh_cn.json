@@ -385,5 +385,13 @@
   "option.AutoChop_AutoEat.label": "体力不足自动进食（Z）",
   "option.AutoChop_AutoEat.description": "检测到饥饿归零或「没有力气」提示时自动按 [Z] 食用便携食物恢复体力；食物耗尽或关闭时将安全停机。",
   "option.AutoChop_SlowWalk.label": "开启慢走对齐（按住 LCtrl）",
-  "option.AutoChop_SlowWalk.description": "移动时自动按住慢走键（LCtrl），适合树距较密时微调站位。"
+  "option.AutoChop_SlowWalk.description": "移动时自动按住慢走键（LCtrl），适合树距较密时微调站位。",
+  "task.capture_tree_samples.label": "采集树木训练截图",
+  "task.capture_tree_samples.description": "用于训练自动砍树的识别模型。本任务不会操作游戏，只按间隔截图；启动后请手动在各种林区走动，覆盖不同树种、远近距离、角度和昼夜。截图保存在 debug/tree_dataset。",
+  "option.CaptureTreeSamples_Settings.label": "采集设置",
+  "option.CaptureTreeSamples_Settings.description": "采集时长与最多张数，先到者为准；与上一张几乎相同的画面会自动跳过。",
+  "option.CaptureTreeSamples_Settings.input.duration_min.label": "采集时长（分钟）",
+  "option.CaptureTreeSamples_Settings.input.duration_min.pattern_msg": "请输入 1-120 的整数",
+  "option.CaptureTreeSamples_Settings.input.max_frames.label": "最多张数",
+  "option.CaptureTreeSamples_Settings.input.max_frames.pattern_msg": "请输入 10-3000 的整数"
 }

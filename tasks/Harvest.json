@@ -717,6 +717,39 @@
           }
         }
       ]
+    },
+    "CaptureTreeSamples_Settings": {
+      "type": "input",
+      "label": "$option.CaptureTreeSamples_Settings.label",
+      "description": "$option.CaptureTreeSamples_Settings.description",
+      "inputs": [
+        {
+          "name": "duration_min",
+          "label": "$option.CaptureTreeSamples_Settings.input.duration_min.label",
+          "default": "15",
+          "placeholder": "15",
+          "pipeline_type": "int",
+          "verify": "^([1-9]|[1-9][0-9]|1[01][0-9]|120)$",
+          "pattern_msg": "$option.CaptureTreeSamples_Settings.input.duration_min.pattern_msg"
+        },
+        {
+          "name": "max_frames",
+          "label": "$option.CaptureTreeSamples_Settings.input.max_frames.label",
+          "default": "400",
+          "placeholder": "400",
+          "pipeline_type": "int",
+          "verify": "^([1-9][0-9]|[1-9][0-9]{2}|[12][0-9]{3}|3000)$",
+          "pattern_msg": "$option.CaptureTreeSamples_Settings.input.max_frames.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_CaptureTreeSamples": {
+          "custom_action_param": {
+            "duration_min": "{duration_min}",
+            "max_frames": "{max_frames}"
+          }
+        }
+      }
     }
   },
   "task": [
@@ -794,6 +827,22 @@
         "AutoChop_AutoPickup",
         "AutoChop_AutoEat",
         "AutoChop_SlowWalk"
+      ]
+    },
+    {
+      "name": "capture_tree_samples",
+      "label": "$task.capture_tree_samples.label",
+      "description": "$task.capture_tree_samples.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_CaptureTreeSamples",
+      "controller": [
+        "petit_windows"
+      ],
+      "option": [
+        "CaptureTreeSamples_Settings"
       ]
     }
   ]

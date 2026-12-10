@@ -385,5 +385,13 @@
   "option.AutoChop_AutoEat.label": "Auto-Eat on Low Stamina (Z)",
   "option.AutoChop_AutoEat.description": "Automatically press [Z] to eat portable food when hunger hits 0 or the low-stamina toast appears; stops safely if empty or disabled.",
   "option.AutoChop_SlowWalk.label": "Slow-Walk Alignment (Hold LCtrl)",
-  "option.AutoChop_SlowWalk.description": "Hold the slow-walk key (LCtrl) while stepping for finer control in dense groves."
+  "option.AutoChop_SlowWalk.description": "Hold the slow-walk key (LCtrl) while stepping for finer control in dense groves.",
+  "task.capture_tree_samples.label": "Capture tree training frames",
+  "task.capture_tree_samples.description": "Collects frames for training the auto-chop tree detector. Sends no input; walk around groves manually (different tree types, distances, angles, day/night). Saved to debug/tree_dataset.",
+  "option.CaptureTreeSamples_Settings.label": "Capture settings",
+  "option.CaptureTreeSamples_Settings.description": "Duration and maximum frame count, whichever comes first; near-duplicate frames are skipped.",
+  "option.CaptureTreeSamples_Settings.input.duration_min.label": "Duration (minutes)",
+  "option.CaptureTreeSamples_Settings.input.duration_min.pattern_msg": "Enter an integer from 1 to 120",
+  "option.CaptureTreeSamples_Settings.input.max_frames.label": "Max frames",
+  "option.CaptureTreeSamples_Settings.input.max_frames.pattern_msg": "Enter an integer from 10 to 3000"
 }
