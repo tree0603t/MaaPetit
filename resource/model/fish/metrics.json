@@ -1,0 +1,20 @@
+{
+  "precision@0.5": 0.0,
+  "recall@0.5": 0.0,
+  "tp": 0,
+  "fp": 0,
+  "fn": 119,
+  "negative_val_frames": 6,
+  "negative_frames_with_false_positive": 0,
+  "input_shape": [
+    1,
+    3,
+    384,
+    640
+  ],
+  "output_shape": [
+    1,
+    6,
+    5040
+  ]
+}
