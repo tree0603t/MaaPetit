@@ -750,6 +750,36 @@
           }
         }
       }
+    },
+    "CaptureTreeSamples_Target": {
+      "type": "select",
+      "label": "$option.CaptureTreeSamples_Target.label",
+      "description": "$option.CaptureTreeSamples_Target.description",
+      "default_case": "tree",
+      "cases": [
+        {
+          "name": "tree",
+          "label": "$option.CaptureTreeSamples_Target.case.tree",
+          "pipeline_override": {
+            "MaaPetit_CaptureTreeSamples": {
+              "custom_action_param": {
+                "target": "tree"
+              }
+            }
+          }
+        },
+        {
+          "name": "flower",
+          "label": "$option.CaptureTreeSamples_Target.case.flower",
+          "pipeline_override": {
+            "MaaPetit_CaptureTreeSamples": {
+              "custom_action_param": {
+                "target": "flower"
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "task": [
@@ -842,6 +872,7 @@
         "petit_windows"
       ],
       "option": [
+        "CaptureTreeSamples_Target",
         "CaptureTreeSamples_Settings"
       ]
     }

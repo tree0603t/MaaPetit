@@ -77,7 +77,8 @@
       "interval_ms": 1500,
       "max_frames": 400,
       "duration_min": 15,
-      "min_change": 6
+      "min_change": 6,
+      "target": "tree"
     },
     "timeout": 7500000
   }
