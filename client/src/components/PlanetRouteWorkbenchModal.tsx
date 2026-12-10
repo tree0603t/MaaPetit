@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type MouseEvent as ReactMouseEvent, type WheelEvent as ReactWheelEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
@@ -9,8 +9,12 @@ import {
   Droplets,
   FolderOpen,
   Map as MapIcon,
+  Maximize2,
+  Minimize2,
   MousePointer2,
   Navigation,
+  PanelRightClose,
+  PanelRightOpen,
   RefreshCw,
   RotateCcw,
   Save,
@@ -141,6 +145,13 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
   const [zoomPct, setZoomPct] = useState(100);
   const [saving, setSaving] = useState(false);
   const [configDirLabel, setConfigDirLabel] = useState('config');
+  const [isFullscreen, setIsFullscreen] = useState(() =>
+    typeof window !== 'undefined' &&
+    import.meta.env.DEV &&
+    new URLSearchParams(window.location.search).get('preview') === 'planet',
+  );
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const canDirectConfig = isTauri() || import.meta.env.DEV;
 
   const kindLabel = useMemo(
     () => ({
@@ -323,19 +334,68 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
 
   const loadFromDisk = useCallback(
     async (manual = false, isCancelled?: () => boolean) => {
-      if (!isTauri()) return;
+      if (isTauri()) {
+        try {
+          const dir = await getConfigDir();
+          if (isCancelled?.()) return;
+          setConfigDirLabel(dir);
+          const fs = await import('@tauri-apps/plugin-fs');
+          const mapJsonPath = joinPath(dir, 'planet_map.json');
+          let targetImageName = DEFAULT_IMAGE_FILE;
+          let loadedJson = false;
+          if (await fs.exists(mapJsonPath)) {
+            const text = await fs.readTextFile(mapJsonPath);
+            if (isCancelled?.()) return;
+            const parsed = normalizeDoc(JSON.parse(text));
+            setZones(parsed.zones);
+            setWaypoints(parsed.waypoints);
+            setSelected(null);
+            historyRef.current = [];
+            loadedJson = true;
+            if (parsed.imageFile) targetImageName = parsed.imageFile;
+          }
+          const imgPath = joinPath(dir, targetImageName);
+          const fallbackImgPath = joinPath(dir, DEFAULT_IMAGE_FILE);
+          const resolvedImg = (await fs.exists(imgPath))
+            ? imgPath
+            : (await fs.exists(fallbackImgPath))
+              ? fallbackImgPath
+              : null;
+          if (resolvedImg && !isCancelled?.()) {
+            const bytes = await fs.readFile(resolvedImg);
+            if (!isCancelled?.()) {
+              loadImageFromBytes(bytes, targetImageName, false);
+              if (manual) {
+                toast.success(t('planetWorkbench.reloadSuccess'));
+              }
+            }
+          } else if (manual) {
+            toast.info(
+              loadedJson ? t('planetWorkbench.reloadImageMissing') : t('planetWorkbench.emptyDesc'),
+            );
+          }
+        } catch (err) {
+          console.error('[PlanetWorkbench] auto-load failed:', err);
+          if (manual) {
+            toast.error(err instanceof Error ? err.message : t('planetWorkbench.loadImageFailed'));
+          }
+        }
+        return;
+      }
+
+      if (!import.meta.env.DEV) return;
       try {
-        const dir = await getConfigDir();
-        if (isCancelled?.()) return;
-        setConfigDirLabel(dir);
-        const fs = await import('@tauri-apps/plugin-fs');
-        const mapJsonPath = joinPath(dir, 'planet_map.json');
+        const infoRes = await fetch('/api/planet-dev/info');
+        if (infoRes.ok) {
+          const info = (await infoRes.json()) as { dir?: string };
+          if (!isCancelled?.() && info.dir) setConfigDirLabel(info.dir);
+        }
         let targetImageName = DEFAULT_IMAGE_FILE;
         let loadedJson = false;
-        if (await fs.exists(mapJsonPath)) {
-          const text = await fs.readTextFile(mapJsonPath);
+        const mapRes = await fetch('/api/planet-dev/map');
+        if (mapRes.ok) {
+          const parsed = normalizeDoc(await mapRes.json());
           if (isCancelled?.()) return;
-          const parsed = normalizeDoc(JSON.parse(text));
           setZones(parsed.zones);
           setWaypoints(parsed.waypoints);
           setSelected(null);
@@ -343,15 +403,12 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
           loadedJson = true;
           if (parsed.imageFile) targetImageName = parsed.imageFile;
         }
-        const imgPath = joinPath(dir, targetImageName);
-        const fallbackImgPath = joinPath(dir, DEFAULT_IMAGE_FILE);
-        const resolvedImg = (await fs.exists(imgPath))
-          ? imgPath
-          : (await fs.exists(fallbackImgPath))
-            ? fallbackImgPath
-            : null;
-        if (resolvedImg && !isCancelled?.()) {
-          const bytes = await fs.readFile(resolvedImg);
+        let imgRes = await fetch(`/api/planet-dev/image?file=${encodeURIComponent(targetImageName)}`);
+        if (!imgRes.ok && targetImageName !== DEFAULT_IMAGE_FILE) {
+          imgRes = await fetch(`/api/planet-dev/image?file=${encodeURIComponent(DEFAULT_IMAGE_FILE)}`);
+        }
+        if (imgRes.ok && !isCancelled?.()) {
+          const bytes = new Uint8Array(await imgRes.arrayBuffer());
           if (!isCancelled?.()) {
             loadImageFromBytes(bytes, targetImageName, false);
             if (manual) {
@@ -364,7 +421,7 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
           );
         }
       } catch (err) {
-        console.error('[PlanetWorkbench] auto-load failed:', err);
+        console.error('[PlanetWorkbench] dev-bridge load failed:', err);
         if (manual) {
           toast.error(err instanceof Error ? err.message : t('planetWorkbench.loadImageFailed'));
         }
@@ -376,9 +433,9 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
   const loadFromDiskRef = useRef(loadFromDisk);
   loadFromDiskRef.current = loadFromDisk;
 
-  // Auto-load config/planet_map.json & config/planet_panorama.png on open in Tauri
+  // Auto-load config/planet_map.json & config/planet_panorama.png on open in Tauri or DEV browser bridge
   useEffect(() => {
-    if (!open || !isTauri()) return;
+    if (!open || (!isTauri() && !import.meta.env.DEV)) return;
     let cancelled = false;
     void loadFromDiskRef.current(false, () => cancelled);
     return () => {
@@ -389,14 +446,25 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
   useEffect(() => {
     if (!open) return;
     draw();
-  }, [open, draw]);
+  }, [open, draw, isFullscreen, sidebarOpen]);
 
   useEffect(() => {
     if (!open) return;
-    const onResize = () => draw();
+    const onResize = () => drawRef.current();
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [open, draw]);
+    const wrap = wrapRef.current;
+    let observer: ResizeObserver | null = null;
+    if (wrap && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        requestAnimationFrame(() => drawRef.current());
+      });
+      observer.observe(wrap);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+    };
+  }, [open]);
 
   const handleUndo = useCallback(() => {
     const prev = historyRef.current.pop();
@@ -514,14 +582,15 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
     draw();
   };
 
-  const handleMouseDown = (event: ReactMouseEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!imgRef.current || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const sx = event.clientX - rect.left;
     const sy = event.clientY - rect.top;
     const pt = screenToImage(sx, sy);
 
-    if (event.button === 1 || (event.button === 0 && spaceDownRef.current)) {
+    if (event.button === 2 || event.button === 1 || (event.button === 0 && spaceDownRef.current)) {
+      event.currentTarget.setPointerCapture(event.pointerId);
       dragRef.current = { mode: 'pan', sx, sy, ox: viewRef.current.ox, oy: viewRef.current.oy };
       return;
     }
@@ -531,8 +600,11 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
       const hit = hitTest(pt.x, pt.y);
       if (!hit) {
         setSelected(null);
+        event.currentTarget.setPointerCapture(event.pointerId);
+        dragRef.current = { mode: 'pan', sx, sy, ox: viewRef.current.ox, oy: viewRef.current.oy };
         return;
       }
+      event.currentTarget.setPointerCapture(event.pointerId);
       if (hit.type === 'zone_resize') {
         pushSnapshot();
         const z = zones[hit.index];
@@ -556,37 +628,41 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
         x: Math.round(pt.x),
         y: Math.round(pt.y),
       };
+      const nextIdx = waypoints.length;
       setWaypoints((prev) => [...prev, next]);
-      setSelected({ type: 'waypoint', index: waypoints.length });
+      setSelected({ type: 'waypoint', index: nextIdx });
     } else {
+      event.currentTarget.setPointerCapture(event.pointerId);
       dragRef.current = { mode: 'draw', x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y };
-      draw();
+      drawRef.current();
     }
   };
 
-  const handleMouseMove = (event: ReactMouseEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const sx = event.clientX - rect.left;
     const sy = event.clientY - rect.top;
     const pt = screenToImage(sx, sy);
-    if (imgRef.current) {
-      setCursorInfo(`(${Math.round(pt.x)}, ${Math.round(pt.y)})`);
-    }
 
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag) {
+      if (imgRef.current) {
+        setCursorInfo(`(${Math.round(pt.x)}, ${Math.round(pt.y)})`);
+      }
+      return;
+    }
     if (drag.mode === 'pan') {
       viewRef.current = {
         ...viewRef.current,
         ox: drag.ox + (sx - drag.sx),
         oy: drag.oy + (sy - drag.sy),
       };
-      draw();
+      drawRef.current();
     } else if (drag.mode === 'draw') {
       drag.x1 = pt.x;
       drag.y1 = pt.y;
-      draw();
+      drawRef.current();
     } else if (drag.mode === 'move_zone') {
       setZones((prev) =>
         prev.map((z, idx) =>
@@ -610,7 +686,10 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
     }
   };
 
-  const handleMouseUp = () => {
+  const handlePointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
     const drag = dragRef.current;
     if (!drag) return;
     dragRef.current = null;
@@ -619,7 +698,7 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
       const y = Math.round(Math.min(drag.y0, drag.y1));
       const w = Math.round(Math.abs(drag.x1 - drag.x0));
       const h = Math.round(Math.abs(drag.y1 - drag.y0));
-      if (w >= 14 && h >= 14) {
+      if (w >= 10 && h >= 10) {
         pushSnapshot();
         const count = zones.filter((z) => z.kind === tool).length + 1;
         const next: PlanetZone = {
@@ -632,10 +711,11 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
           h,
           enabled: true,
         };
+        const nextIdx = zones.length;
         setZones((prev) => [...prev, next]);
-        setSelected({ type: 'zone', index: zones.length });
+        setSelected({ type: 'zone', index: nextIdx });
       }
-      draw();
+      drawRef.current();
     }
   };
 
@@ -712,6 +792,40 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
       return;
     }
 
+    if (import.meta.env.DEV) {
+      setSaving(true);
+      try {
+        let imageBase64: string | undefined;
+        if (imgBytesRef.current) {
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < imgBytesRef.current.length; i += chunk) {
+            bin += String.fromCharCode(...imgBytesRef.current.subarray(i, i + chunk));
+          }
+          imageBase64 = btoa(bin);
+        }
+        const res = await fetch('/api/planet-dev/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonText,
+            imageFile: doc.image_file,
+            imageBase64,
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { path?: string };
+          imgBytesRef.current = null;
+          toast.success(t('planetWorkbench.saveTauriSuccess', { path: data.path ?? 'config/planet_map.json' }));
+          return;
+        }
+      } catch {
+        // Fallback to browser file download when DEV server bridge is unavailable.
+      } finally {
+        setSaving(false);
+      }
+    }
+
     const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -760,14 +874,34 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
     { id: 'waypoint', label: `${t('planetWorkbench.kindWaypoint')} (4)`, icon: Navigation, dot: KIND_STYLE.waypoint.color },
   ];
 
+  const toggleFullscreen = async () => {
+    setIsFullscreen((prev) => !prev);
+    if (isTauri()) {
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        await getCurrentWindow().toggleMaximize();
+      } catch {
+        // Ignore window maximize errors
+      }
+    }
+  };
+
   return createPortal(
     <div
-      className="fixed inset-0 z-[130] flex items-center justify-center bg-black/60 backdrop-blur-[3px] p-4 sm:p-6"
+      className={clsx(
+        'fixed inset-0 z-[130] flex items-center justify-center bg-black/60 backdrop-blur-[3px]',
+        isFullscreen ? 'p-0' : 'p-4 sm:p-6',
+      )}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (!isFullscreen && e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-border bg-bg-secondary shadow-2xl">
+      <div
+        className={clsx(
+          'flex flex-col overflow-hidden border border-border bg-bg-secondary shadow-2xl',
+          isFullscreen ? 'h-screen w-screen rounded-none border-0' : 'h-[88vh] w-full max-w-6xl rounded-2xl',
+        )}
+      >
         {/* 顶部标题栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-bg-secondary px-5 py-3.5">
           <div className="flex items-center gap-3 min-w-0">
@@ -805,7 +939,7 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
                 e.target.value = '';
               }}
             />
-            {isTauri() ? (
+            {canDirectConfig ? (
               <button
                 type="button"
                 onClick={() => void loadFromDisk(true)}
@@ -838,7 +972,23 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-60"
             >
               <Save className="h-3.5 w-3.5" />
-              {isTauri() ? t('planetWorkbench.saveConfig') : t('planetWorkbench.exportJson')}
+              {canDirectConfig ? t('planetWorkbench.saveConfig') : t('planetWorkbench.exportJson')}
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              title={isFullscreen ? t('planetWorkbench.exitFullscreen') : t('planetWorkbench.fullscreen')}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-bg-primary text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+            >
+              {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((prev) => !prev)}
+              title={t('planetWorkbench.toggleSidebar')}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-bg-primary text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+            >
+              {sidebarOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
             </button>
             <button
               type="button"
@@ -909,11 +1059,22 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
             <canvas
               ref={canvasRef}
               onWheel={handleWheel}
-              onMouseDown={handleMouseDown}
-              onMouseMove={handleMouseMove}
-              onMouseUp={handleMouseUp}
-              className={clsx('block h-full w-full', tool === 'select' ? 'cursor-default' : 'cursor-crosshair')}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+              onContextMenu={(e) => e.preventDefault()}
+              className={clsx('block h-full w-full touch-none select-none', tool === 'select' ? 'cursor-default' : 'cursor-crosshair')}
             />
+            {hasImage && (
+              <div className="pointer-events-none absolute top-3 left-3 rounded-md border border-border/80 bg-bg-secondary/90 px-2.5 py-1 text-[11px] text-text-secondary">
+                {tool === 'select'
+                  ? t('planetWorkbench.selectHint')
+                  : tool === 'waypoint'
+                    ? t('planetWorkbench.waypointHint')
+                    : t('planetWorkbench.drawHint')}
+              </div>
+            )}
             {!hasImage && (
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
                 <MapIcon className="mb-3 h-10 w-10 text-text-secondary/50" />
@@ -934,6 +1095,7 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
             </div>
           </div>
 
+          {sidebarOpen ? (
           <aside className="flex w-80 shrink-0 flex-col border-l border-border bg-bg-secondary">
             <div className="border-b border-border p-3.5 space-y-2.5">
               <div className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
@@ -1109,6 +1271,7 @@ export function PlanetRouteWorkbenchModal({ open, onClose }: PlanetRouteWorkbenc
               {t('planetWorkbench.footerHint', { dir: configDirLabel })}
             </div>
           </aside>
+          ) : null}
         </div>
       </div>
     </div>,
