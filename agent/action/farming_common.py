@@ -6,9 +6,8 @@ from typing import Callable
 
 from daily.runtime import Runtime
 from food_vision import FoodVision, perform_safe_eat
-from navigation.controller import relative_camera
-from navigation.map_return import YAW_PX_PER_DEG, _shortest_signed_angle_deg
-from navigation.planet_map import PlanetZone, locate_player_on_panorama
+from navigation.map_return import _shortest_signed_angle_deg
+from navigation.planet_map import PlanetZone, locate_player_on_panorama, turn_camera_deg
 
 
 SETTLE_DELAY_SEC = 0.12
@@ -56,8 +55,7 @@ def orient_north(runtime: Runtime, pano_bgr, player_name: str | None) -> str | N
     if heading is not None:
         delta = _shortest_signed_angle_deg(0.0, float(heading))
         if abs(delta) >= 6.0:
-            relative_camera(runtime.controller, int(round(delta * YAW_PX_PER_DEG)), 0)
-            runtime.sleep(0.14)
+            turn_camera_deg(runtime, delta)
     return updated_name
 
 

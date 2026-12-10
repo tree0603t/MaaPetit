@@ -1105,6 +1105,46 @@ def select_waypoint_route(
     return [pts[idx] for idx in chain]
 
 
+# Learned yaw sensitivity (camera px per heading degree), shared by all navigation calls in this
+# agent process. Starts at the upstream default and is refined from observed map-arrow turns.
+_learned_px_per_deg: float = float(YAW_PX_PER_DEG)
+
+
+def turn_camera_deg(runtime: Any, delta_deg: float, *, px_per_deg: float | None = None) -> int:
+    """Turn the camera by `delta_deg` (positive = right) in <=240 px chunks, like map_return does.
+
+    A single large relative move is clamped or dropped by the game, which left the character
+    walking straight ahead. Returns the commanded pixel total.
+    """
+    ppd = float(px_per_deg) if px_per_deg else _learned_px_per_deg
+    total = int(round(float(delta_deg) * ppd))
+    remaining = total
+    while remaining != 0 and not getattr(runtime, "stopped", False):
+        chunk = max(-240, min(240, remaining))
+        relative_camera(runtime.controller, chunk, 0)
+        remaining -= chunk
+        runtime.sleep(0.06)
+    runtime.sleep(0.12)
+    return total
+
+
+def _learn_yaw(commanded_px: int, heading_before: float | None, heading_after: float | None, runtime: Any) -> None:
+    """Refine `_learned_px_per_deg` from how far the map arrow actually rotated after a turn+walk."""
+    global _learned_px_per_deg
+    if heading_before is None or heading_after is None or abs(commanded_px) < 25 * 4:
+        return
+    observed = _shortest_signed_angle_deg(float(heading_after), float(heading_before))
+    if abs(observed) < 10.0 or (observed > 0) != (commanded_px > 0):
+        return
+    measured = abs(commanded_px) / abs(observed)
+    if not 2.0 <= measured <= 40.0:
+        return
+    old = _learned_px_per_deg
+    _learned_px_per_deg = max(2.0, min(40.0, 0.5 * old + 0.5 * measured))
+    if abs(_learned_px_per_deg - old) >= 0.5 and hasattr(runtime, "log"):
+        runtime.log(f"转向灵敏度自动校准：{old:.1f} → {_learned_px_per_deg:.1f} 像素/度。")
+
+
 def navigate_to_panorama_point(
     runtime: Any,
     adapter: Any,
@@ -1129,6 +1169,8 @@ def navigate_to_panorama_point(
     best_dist = float("inf")
     no_progress_legs = 0
     attempt = 0
+    last_turn_px = 0
+    last_heading: float | None = None
     while attempt < leg_budget:
         if getattr(runtime, "stopped", False):
             return (False, cur_name)
@@ -1165,11 +1207,15 @@ def navigate_to_panorama_point(
 
         bearing_deg = math.degrees(math.atan2(target_xy[0] - px, -(target_xy[1] - py))) % 360.0
         heading = loc.get("heading_deg")
+        _learn_yaw(last_turn_px, last_heading, heading, runtime)
+        last_turn_px = 0
+        last_heading = heading
         if heading is not None:
             delta_deg = _shortest_signed_angle_deg(bearing_deg, float(heading))
             if abs(delta_deg) >= 6.0:
-                relative_camera(runtime.controller, int(round(delta_deg * YAW_PX_PER_DEG)), 0)
-                runtime.sleep(0.14)
+                last_turn_px = turn_camera_deg(runtime, delta_deg)
+        elif hasattr(runtime, "log"):
+            runtime.log("地图上未识别到角色朝向箭头，本段按当前视角直行。")
 
         walk_sec = min(max_leg_sec, max(0.35, dist / max(15.0, px_per_sec)))
         elapsed = 0.0
