@@ -3,7 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 import { readFileSync, readdirSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import type { Plugin } from "vite";
 
 // @ts-expect-error process is a nodejs global
@@ -61,9 +61,78 @@ function aggregatorLocalIcons(): Plugin {
   } };
 }
 
+function planetWorkbenchDevBridge(): Plugin {
+  // @ts-expect-error process is a nodejs global
+  const configDir = path.resolve(process.env.PLANET_CONFIG_DIR || path.resolve(__dirname, "../config"));
+  return {
+    name: "planet-workbench-dev-bridge",
+    apply: "serve",
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const url = new URL(req.url ?? "/", "http://localhost");
+        if (!url.pathname.startsWith("/api/planet-dev/")) return next();
+        res.setHeader("Cache-Control", "no-store");
+        try {
+          if (url.pathname === "/api/planet-dev/info" && req.method === "GET") {
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            res.end(JSON.stringify({ dir: configDir }));
+            return;
+          }
+          if (url.pathname === "/api/planet-dev/map" && req.method === "GET") {
+            const text = await readFile(path.join(configDir, "planet_map.json"), "utf-8");
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            res.end(text);
+            return;
+          }
+          if (url.pathname === "/api/planet-dev/image" && req.method === "GET") {
+            const rawName = path.basename(url.searchParams.get("file") || "planet_panorama.png");
+            const imgFile = path.join(configDir, rawName);
+            const bytes = await readFile(imgFile);
+            const mime = rawName.toLowerCase().endsWith(".jpg") || rawName.toLowerCase().endsWith(".jpeg")
+              ? "image/jpeg"
+              : "image/png";
+            res.setHeader("Content-Type", mime);
+            res.end(bytes);
+            return;
+          }
+          if (url.pathname === "/api/planet-dev/save" && req.method === "POST") {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            }
+            const payload = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+              jsonText?: string;
+              imageFile?: string;
+              imageBase64?: string;
+            };
+            await mkdir(configDir, { recursive: true });
+            const mapPath = path.join(configDir, "planet_map.json");
+            if (typeof payload.jsonText === "string") {
+              await writeFile(mapPath, payload.jsonText, "utf-8");
+            }
+            if (typeof payload.imageBase64 === "string" && payload.imageBase64.length > 0) {
+              const imgName = path.basename(payload.imageFile || "planet_panorama.png");
+              await writeFile(path.join(configDir, imgName), Buffer.from(payload.imageBase64, "base64"));
+            }
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            res.end(JSON.stringify({ ok: true, path: mapPath }));
+            return;
+          }
+          res.statusCode = 404;
+          res.end("Not Found");
+        } catch (err) {
+          res.statusCode = 404;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        }
+      });
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [aggregatorLocalIcons(), react(), tailwindcss()],
+  plugins: [planetWorkbenchDevBridge(), aggregatorLocalIcons(), react(), tailwindcss()],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),

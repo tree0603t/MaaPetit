@@ -608,34 +608,51 @@ def stitch_map_frames(
 
 
 def preannotate_farmlands(pano: np.ndarray, valid_mask: np.ndarray) -> list[dict[str, Any]]:
-    """Conservatively pre-box obvious brown tilled farmland blocks as draft harvest zones."""
+    """Conservatively pre-box tilled farmlands (`harvest`) and tree groves (`chop`) on an island panorama."""
     hsv = cv2.cvtColor(pano, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(pano, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 55, 140)
+    edges_fine = cv2.Canny(gray, 45, 110)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-
-    soil = valid_mask & (h >= 11) & (h <= 23) & (s >= 175) & (v >= 105) & (v <= 182)
-    soil_u8 = cv2.morphologyEx(soil.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    grouped = cv2.morphologyEx(
-        soil_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
-    )
-
-    num, labels, stats, _ = cv2.connectedComponentsWithStats(grouped)
-    zones: list[dict[str, Any]] = []
     ph, pw = pano.shape[:2]
 
-    for idx in range(1, num):
-        x, y, w, h_box, area = [int(val) for val in stats[idx]]
-        if area < 650 or min(w, h_box) < 20:
+    # Isolate the main green island interior (excludes outer ocean, sandy beach, and border black).
+    land = valid_mask & (h >= 26) & (h <= 50) & (s >= 140) & (v >= 90)
+    land_u8 = cv2.morphologyEx(land.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((45, 45), np.uint8))
+    land_u8 = cv2.morphologyEx(land_u8, cv2.MORPH_OPEN, np.ones((25, 25), np.uint8))
+    n_l, lbl_l, st_l, _ = cv2.connectedComponentsWithStats(land_u8)
+    if n_l > 1:
+        main_id = 1 + int(np.argmax(st_l[1:, cv2.CC_STAT_AREA]))
+        island = lbl_l == main_id
+    else:
+        island = valid_mask.copy()
+    island_inner = cv2.erode(island.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+
+    zones: list[dict[str, Any]] = []
+    harvest_boxes: list[tuple[int, int, int, int]] = []
+
+    # 1. Tilled farmlands (`harvest`)
+    soil = island_inner & (h >= 12) & (h <= 23) & (s >= 195) & (v >= 145) & (v <= 218)
+    soil_u8 = cv2.morphologyEx(soil.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    grouped_soil = cv2.morphologyEx(
+        soil_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (19, 19))
+    )
+    num_f, labels_f, stats_f, _ = cv2.connectedComponentsWithStats(grouped_soil)
+
+    for idx in range(1, num_f):
+        x, y, w, h_box, area = [int(val) for val in stats_f[idx]]
+        if area < 1300 or min(w, h_box) < 28:
             continue
-        if max(w, h_box) / max(1, min(w, h_box)) > 3.5:
+        if max(w, h_box) / max(1, min(w, h_box)) > 3.2:
             continue
-        comp = labels[y : y + h_box, x : x + w] == idx
-        if float(comp.sum()) / float(w * h_box) < 0.58:
+        comp = labels_f[y : y + h_box, x : x + w] == idx
+        if float(comp.sum()) / float(w * h_box) < 0.55:
             continue
+        med_v = float(np.median(v[y : y + h_box, x : x + w][comp]))
+        dark_ratio = float((v[y : y + h_box, x : x + w] < 115).mean())
         edge_ratio = float((edges[y : y + h_box, x : x + w][comp] > 0).mean())
-        comp_v_med = float(np.median(v[y : y + h_box, x : x + w][comp]))
-        if edge_ratio > 0.14 or comp_v_med > 176.0:
+        box_edge_ratio = float((edges_fine[y : y + h_box, x : x + w] > 0).mean())
+        if med_v < 152.0 or dark_ratio > 0.14 or edge_ratio > 0.18 or box_edge_ratio > 0.19:
             continue
 
         px0, py0 = max(0, x - 10), max(0, y - 10)
@@ -646,10 +663,11 @@ def preannotate_farmlands(pano: np.ndarray, valid_mask: np.ndarray) -> list[dict
         if float(((ring_s < 150) & (ring_v > 195) & ring_valid).mean()) > 0.35:
             continue
 
+        harvest_boxes.append((x, y, w, h_box))
         zones.append(
             {
-                "id": f"zone_{len(zones) + 1}",
-                "name": f"预标耕地 {len(zones) + 1}",
+                "id": f"harvest_{len(harvest_boxes)}",
+                "name": f"预标耕地 {len(harvest_boxes)}",
                 "kind": "harvest",
                 "x": x,
                 "y": y,
@@ -658,6 +676,73 @@ def preannotate_farmlands(pano: np.ndarray, valid_mask: np.ndarray) -> list[dict
                 "enabled": True,
             }
         )
+
+    # 2. Tree groves (`chop`): flat sunlit grass has S >= 246, whereas tree canopies sit lower in S
+    #    and always cast dark adjacent drop shadows.
+    olive_tree = island_inner & (h >= 25) & (h <= 36) & (s >= 165) & (s <= 238) & (v >= 115) & (v <= 245)
+    pine_tree = island_inner & (h >= 42) & (h <= 64) & (s >= 130) & (s <= 235) & (v >= 80) & (v <= 190)
+    peach_tree = island_inner & (h >= 8) & (h <= 19) & (s >= 75) & (s <= 190) & (v >= 150) & (v <= 246)
+    plaza = island_inner & (s <= 155) & (v >= 195)
+    plaza_mask = (
+        cv2.dilate(
+            cv2.morphologyEx(plaza.astype(np.uint8), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8)),
+            np.ones((9, 9), np.uint8),
+        )
+        > 0
+    )
+    water = (h >= 52) & (h <= 98) & (s >= 90) & (v >= 60)
+    shadow = (v < 125) & island
+    shadow_near = (
+        cv2.dilate(shadow.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_RECT, (15, 19))) > 0
+    )
+
+    tree_raw = (olive_tree | pine_tree | peach_tree) & shadow_near & (~plaza_mask)
+    for hx, hy, hw, hh in harvest_boxes:
+        tree_raw[max(0, hy - 4) : min(ph, hy + hh + 4), max(0, hx - 4) : min(pw, hx + hw + 4)] = False
+
+    tree_u8 = cv2.morphologyEx(tree_raw.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    grouped_tree = cv2.morphologyEx(
+        tree_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+    )
+    num_t, _, stats_t, _ = cv2.connectedComponentsWithStats(grouped_tree)
+    chop_count = 0
+
+    for idx in range(1, num_t):
+        x, y, w, h_box, area = [int(val) for val in stats_t[idx]]
+        if area < 900 or min(w, h_box) < 22:
+            continue
+        roi_gray = gray[y : y + h_box, x : x + w]
+        if float(roi_gray.std()) < 18.0:
+            continue
+        canopy_px = int(
+            (
+                olive_tree[y : y + h_box, x : x + w]
+                | pine_tree[y : y + h_box, x : x + w]
+                | peach_tree[y : y + h_box, x : x + w]
+            ).sum()
+        )
+        if canopy_px / float(max(1, w * h_box)) < 0.25:
+            continue
+        # Real tree canopies are strongly textured (crowns + shadows); grassy cliff terraces and ponds are not.
+        if float(cv2.Laplacian(roi_gray, cv2.CV_32F).var()) < 95.0:
+            continue
+        if float(water[y : y + h_box, x : x + w].mean()) > 0.08:
+            continue
+
+        chop_count += 1
+        zones.append(
+            {
+                "id": f"chop_{chop_count}",
+                "name": f"预标林区 {chop_count}",
+                "kind": "chop",
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h_box,
+                "enabled": True,
+            }
+        )
+
     return zones
 
 
