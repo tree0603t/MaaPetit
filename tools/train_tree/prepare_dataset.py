@@ -18,8 +18,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--chunk", type=int, default=16)
-    ap.add_argument("--val-every", type=int, default=8, help="1 of every N chunks goes to val")
+    ap.add_argument("--chunk", type=int, default=8)
+    ap.add_argument("--val-every", type=int, default=6, help="1 of every N chunks goes to val")
     args = ap.parse_args()
 
     images = sorted((args.src / "images").glob("*.jpg"))
@@ -32,8 +32,18 @@ def main() -> None:
         (args.out / "images" / split).mkdir(parents=True, exist_ok=True)
         (args.out / "labels" / split).mkdir(parents=True, exist_ok=True)
 
-    for i, img in enumerate(labelled):
-        split = "val" if (i // args.chunk) % args.val_every == args.val_every // 2 else "train"
+    def has_boxes(img: Path) -> bool:
+        return any(line.strip() for line in (args.src / "labels" / f"{img.stem}.txt").read_text().splitlines())
+
+    # Split positives and negatives separately so both kinds always reach the val set.
+    split_of: dict[Path, str] = {}
+    for group in ([p for p in labelled if has_boxes(p)], [p for p in labelled if not has_boxes(p)]):
+        chunk = args.chunk if len(group) >= args.chunk * args.val_every else max(2, len(group) // (2 * args.val_every))
+        for i, img in enumerate(group):
+            split_of[img] = "val" if (i // chunk) % args.val_every == args.val_every // 2 else "train"
+
+    for img in labelled:
+        split = split_of[img]
         src_label = args.src / "labels" / f"{img.stem}.txt"
         lines = []
         for raw in src_label.read_text(encoding="utf-8").splitlines():

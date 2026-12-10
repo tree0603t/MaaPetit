@@ -5,7 +5,7 @@ on:
     inputs:
       epochs:
         description: "Training epochs"
-        default: "60"
+        default: "80"
       dataset_ref:
         description: "Dataset branch"
         default: "dataset/tree"
