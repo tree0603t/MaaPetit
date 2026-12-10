@@ -48,11 +48,12 @@ jobs:
         run: |
           yolo detect train model=yolov8n.pt data=work/data/data.yaml \
             epochs=${{ inputs.epochs }} imgsz=640 batch=16 workers=2 device=cpu \
-            project=work/runs name=tree exist_ok=True patience=20 \
+            project="$GITHUB_WORKSPACE/work/runs" name=tree exist_ok=True patience=20 \
             fliplr=0.5 hsv_v=0.5 mosaic=1.0 close_mosaic=10 plots=True
 
       - name: Export ONNX (640x384, same as fish_det.onnx)
         run: |
+          test -f work/runs/tree/weights/best.pt || { echo "best.pt not found"; find / -name best.pt -path "*tree*" 2>/dev/null; exit 1; }
           python -c "from ultralytics import YOLO; YOLO('work/runs/tree/weights/best.pt').export(format='onnx', imgsz=(384, 640), opset=12, simplify=True)"
           cp work/runs/tree/weights/best.onnx work/tree_det.onnx
 
@@ -60,13 +61,16 @@ jobs:
         run: python code/tools/train_tree/check_onnx.py work/tree_det.onnx work/data
 
       - name: Upload training artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: warn
           name: tree-detector-${{ github.run_number }}
           path: |
             work/tree_det.onnx
             work/metrics.json
             work/runs/tree/results.csv
+            work/runs/tree/weights/best.pt
             work/runs/tree/*.png
             work/runs/tree/*.jpg
 
