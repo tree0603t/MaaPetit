@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import time
 
 import cv2
@@ -24,7 +25,8 @@ from client_config import parse_custom_param
 from daily.exploration import PICKUP_LABEL_HARVEST, PICKUP_LABEL_PICK, PickupDetector
 from daily.runtime import ROOT, Runtime
 from food_vision import FoodVision
-from tree_vision import TreeDetectorAI, pick_nearest_tree
+from daily.clock import server_day_key
+from tree_vision import AxeHud, TreeDetectorAI, pick_nearest_tree, wood_feed_hit
 from navigation.planet_map import (
     PlanetZone,
     load_planet_map,
@@ -295,25 +297,125 @@ def _collect_drops(runtime: Runtime, detector, *, cooldown_sec: float, max_picku
     return picked
 
 
-# Rough yaw per screen pixel (~77 deg horizontal FOV over 1280 px); the aim loop re-detects
-# after every turn, so errors in this constant only cost an extra correction step.
+# Rough yaw per screen pixel (~77 deg horizontal FOV over 1280 px); every aim step re-detects,
+# so an error here only costs one more correction.
 AIM_DEG_PER_PX = 0.06
 AIM_CENTRE_TOLERANCE_PX = 70
+# A tree counts as "in reach" once its box is tall and straddles the screen centre.
+CLOSE_MIN_HEIGHT_FRAC = 0.55
+CLOSE_MIN_BOTTOM_FRAC = 0.70
+APPROACH_TICK_SEC = 0.25
+SWINGS_PER_TREE = 3
+CHOP_MEMORY_FILE = ROOT / "config" / "chop_memory.json"
+
+
+# ----------------------------------------------------------------------------- memory
+def _load_chop_memory() -> dict:
+    try:
+        data = json.loads(CHOP_MEMORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def zone_done_today(zone_id: str) -> bool:
+    day = _load_chop_memory().get(server_day_key(), {})
+    return bool(day.get(zone_id, {}).get("done"))
+
+
+def record_zone_result(zone_id: str, *, trees: int, done: bool) -> None:
+    today = server_day_key()
+    mem = _load_chop_memory()
+    mem = {today: mem.get(today, {})}  # keep only today's record; it refreshes at 06:00
+    entry = mem[today].setdefault(zone_id, {"trees": 0, "done": False})
+    entry["trees"] = int(entry.get("trees", 0)) + int(trees)
+    entry["done"] = bool(entry.get("done")) or done
+    try:
+        CHOP_MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CHOP_MEMORY_FILE.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------------------------- axe
+def ensure_axe_equipped(runtime: Runtime, adapter, hud: AxeHud) -> bool:
+    """Make sure the axe is in hand; switch via the Tab wheel using the user's recorded axe icon."""
+    if not hud.ready:
+        return True
+    for _ in range(2):
+        if hud.is_axe_equipped(runtime.capture()):
+            return True
+        runtime.sleep(0.4)  # mid-swing frames hide the glyph; look twice before switching
+    if not hud.wheel_ready:
+        runtime.log("当前手上不是斧头，且尚未录入工具轮盘中的斧头图标（resource/image/chop/wheel_axe_icon.png），请手动切换为斧头。")
+        return False
+
+    from fishing_vision import _resolve_tool_ring_vk
+    from navigation.controller import relative_camera
+
+    tool_vk = _resolve_tool_ring_vk(runtime)
+    centre = (640, 360)
+    for attempt in range(3):
+        if runtime.stopped:
+            return False
+        adapter.check()
+        held = False
+        slot = None
+        try:
+            if adapter.controller.post_key_down(tool_vk).wait().succeeded:
+                adapter.held.add(tool_vk)
+                held = True
+            runtime.sleep(0.32)
+            slot = hud.find_wheel_axe(runtime.capture())
+            if slot is None:
+                runtime.sleep(0.22)
+                slot = hud.find_wheel_axe(runtime.capture())
+            if slot is not None:
+                vx, vy = slot[0] - centre[0], slot[1] - centre[1]
+                relative_camera(runtime.controller, int(vx), int(vy))
+                runtime.sleep(0.15)
+                runtime.move(*slot)
+                runtime.sleep(0.15)
+        finally:
+            if held:
+                adapter.release_key(tool_vk)
+        runtime.sleep(0.45)
+        frame = runtime.capture()
+        if slot is not None and hud.find_wheel_axe(frame) is not None:
+            # Toggle-style wheel stayed open after release: click the slot directly.
+            runtime.click(int(slot[0]), int(slot[1]), post_delay=0.45)
+            frame = runtime.capture()
+        if hud.is_axe_equipped(frame):
+            runtime.log("已通过工具轮盘自动切换为斧头。")
+            return True
+        runtime.sleep(0.25)
+    runtime.log("未能自动切换为斧头，请确认工具轮盘中的斧头图标与录入的一致，或手动切换后重试。")
+    return False
+
+
+# ----------------------------------------------------------------------------- targeting
+def _find_target(runtime: Runtime, tree_det: TreeDetectorAI):
+    frame = runtime.capture()
+    return pick_nearest_tree(tree_det.detect(frame), frame=frame)
+
+
+def _is_close(t) -> bool:
+    return t.h >= CLOSE_MIN_HEIGHT_FRAC * 720 and t.bottom >= CLOSE_MIN_BOTTOM_FRAC * 720 and t.x <= 640 <= t.x + t.w
 
 
 def _aim_at_nearest_tree(runtime: Runtime, tree_det: TreeDetectorAI, *, scan_turns: int = 5) -> bool:
-    """Turn until the nearest detected tree is centred. Scans in 60 deg steps if none is visible."""
+    """Centre the nearest unchopped tree; scan in 60 deg steps when none is visible."""
     for scan in range(scan_turns + 1):
         if runtime.stopped:
             return False
-        target = pick_nearest_tree(tree_det.detect(runtime.capture()))
+        target = _find_target(runtime, tree_det)
         if target is not None:
             for _ in range(3):
                 dx = target.cx - 640.0
                 if abs(dx) <= AIM_CENTRE_TOLERANCE_PX:
                     break
                 turn_camera_deg(runtime, dx * AIM_DEG_PER_PX)
-                nxt = pick_nearest_tree(tree_det.detect(runtime.capture()))
+                nxt = _find_target(runtime, tree_det)
                 if nxt is None:
                     break
                 target = nxt
@@ -323,108 +425,180 @@ def _aim_at_nearest_tree(runtime: Runtime, tree_det: TreeDetectorAI, *, scan_tur
     return False
 
 
-def _bump_chop_zone(
+def _approach_tree(runtime: Runtime, adapter, tree_det: TreeDetectorAI, *, slow_walk: bool, max_sec: float = 6.0) -> str:
+    """Walk toward the centred tree, steering as we go. Returns close / blocked / lost / timeout."""
+    target = _find_target(runtime, tree_det)
+    if target is not None and _is_close(target):
+        return "close"
+    slow_binding = adapter.bindings.get("slow_walk") if slow_walk else None
+    prev = runtime.capture()
+    still = lost = 0
+    elapsed = 0.0
+    result = "timeout"
+    if slow_binding is not None:
+        adapter._down(slow_binding)
+    adapter.key_down("forward")
+    try:
+        while elapsed < max_sec and not runtime.stopped:
+            adapter.wait(APPROACH_TICK_SEC)
+            elapsed += APPROACH_TICK_SEC
+            cur = runtime.capture()
+            target = pick_nearest_tree(tree_det.detect(cur), frame=cur)
+            if target is None:
+                lost += 1
+                if lost >= 3:
+                    result = "lost"
+                    break
+            else:
+                lost = 0
+                if _is_close(target):
+                    result = "close"
+                    break
+                dx = target.cx - 640.0
+                if abs(dx) > 110:
+                    turn_camera_deg(runtime, dx * AIM_DEG_PER_PX * 0.6)
+            if _world_motion(prev, cur) < BLOCKED_MOTION_THRESHOLD:
+                still += 1
+                if still >= BLOCKED_STILL_TICKS and elapsed >= 0.75:
+                    result = "blocked"
+                    break
+            else:
+                still = 0
+            prev = cur
+    finally:
+        adapter.key_up("forward")
+        if slow_binding is not None:
+            adapter._up(slow_binding)
+    runtime.sleep(0.1)
+    return result
+
+
+def _swing_and_check(runtime: Runtime, swing_interval_sec: float) -> str | None:
+    if not runtime.press_key("primary_action", post_delay=swing_interval_sec):
+        return None
+    got = wood_feed_hit(runtime)
+    if got is None:
+        runtime.sleep(0.35)
+        got = wood_feed_hit(runtime)
+    return got
+
+
+def _chop_tree(runtime: Runtime, *, swing_interval_sec: float, counters: dict[str, int], swings: int = SWINGS_PER_TREE) -> str:
+    """Probe with one swing; continue to SWINGS_PER_TREE only if wood drops. Returns chopped / spent."""
+    first = _swing_and_check(runtime, swing_interval_sec)
+    counters["swings"] += 1
+    if first is None:
+        # One more probe: the drop toast can lag behind the swing animation.
+        first = _swing_and_check(runtime, swing_interval_sec)
+        counters["swings"] += 1
+        if first is None:
+            return "spent"
+    for _ in range(max(0, swings - 1)):
+        if runtime.stopped:
+            break
+        runtime.press_key("primary_action", post_delay=swing_interval_sec)
+        counters["swings"] += 1
+    return "chopped"
+
+
+# ----------------------------------------------------------------------------- grove loop
+def _chop_zone(
     runtime: Runtime,
     adapter,
     food_vision,
-    detector,
+    pickup_det,
     zone: PlanetZone,
     pano_bgr,
     *,
     player_name: str | None,
-    swings_per_spot: int,
     swing_interval_sec: float,
+    swings_per_tree: int,
     auto_eat: bool,
     slow_walk: bool,
     pickup_cooldown_sec: float,
     max_pickups_per_spot: int,
     time_budget_sec: float,
     counters: dict[str, int],
-    tree_det: TreeDetectorAI | None = None,
-) -> tuple[str, str | None]:
-    """Chop inside one grove by bumping into trees. Returns `(stop_reason, player_name)`."""
+    tree_det: TreeDetectorAI,
+    axe_hud: AxeHud,
+) -> tuple[str, str | None, bool]:
+    """Chop every unchopped tree of one grove. Returns (stop_reason, player_name, grove_exhausted)."""
     deadline = time.monotonic() + time_budget_sec
-    misses_in_row = 0
+    spent_in_row = 0
+    empty_scans = 0
     trees_since_check = 0
     turn_sign = 1
 
     while time.monotonic() < deadline:
         if runtime.stopped:
-            return "manual_stop", player_name
+            return "manual_stop", player_name, False
         ok, eats, reason = ensure_stamina(runtime, food_vision, auto_eat=auto_eat, task_label="自动砍树")
         counters["eats"] += eats
         if not ok:
-            return reason or "low_stamina", player_name
+            return reason or "low_stamina", player_name, False
+        if not ensure_axe_equipped(runtime, adapter, axe_hud):
+            return "no_axe", player_name, False
 
-        # Leave nothing on the ground from the previous tree before moving on.
-        counters["pickups"] += _collect_drops(
-            runtime, detector, cooldown_sec=pickup_cooldown_sec, max_pickups=max_pickups_per_spot
-        )
+        if not _aim_at_nearest_tree(runtime, tree_det):
+            empty_scans += 1
+            if empty_scans >= 2:
+                runtime.log(f"「{zone.name}」周围已找不到未砍过的树。")
+                return "completed", player_name, True
+            runtime.log("附近没有未砍过的树，返回林区中心再找一圈。")
+            ok_nav, player_name = navigate_to_panorama_point(runtime, adapter, pano_bgr, zone.center, player_name=player_name)
+            if not ok_nav:
+                return "left_zone", player_name, False
+            continue
+        empty_scans = 0
 
-        aimed = tree_det is not None and tree_det.ready and _aim_at_nearest_tree(runtime, tree_det)
-        blocked = _walk_until_blocked(runtime, adapter, max_sec=4.0 if aimed else 2.4, slow_walk=slow_walk)
+        approach = _approach_tree(runtime, adapter, tree_det, slow_walk=slow_walk)
         if runtime.stopped:
-            return "manual_stop", player_name
+            return "manual_stop", player_name, False
         counters["spots"] += 1
+        if approach in ("lost", "timeout"):
+            turn_camera_deg(runtime, 45.0 * turn_sign)
+            continue
 
-        if not blocked:
-            misses_in_row += 1
-            if not aimed:
-                turn_camera_deg(runtime, 55.0 * turn_sign)
+        outcome = _chop_tree(runtime, swing_interval_sec=swing_interval_sec, counters=counters, swings=swings_per_tree)
+        counters["pickups"] += _collect_drops(
+            runtime, pickup_det, cooldown_sec=pickup_cooldown_sec, max_pickups=max_pickups_per_spot
+        )
+        if outcome == "chopped":
+            counters["trees"] += 1
+            trees_since_check += 1
+            spent_in_row = 0
+            runtime.log(f"砍完第 {counters['trees']} 棵树（{zone.name}）。")
         else:
-            tree_drops = 0
-            for round_idx in range(4):
-                for _ in range(swings_per_spot):
-                    if runtime.stopped:
-                        return "manual_stop", player_name
-                    if not runtime.press_key("primary_action", post_delay=swing_interval_sec):
-                        return "input_failed", player_name
-                    counters["swings"] += 1
-                got = _collect_drops(
-                    runtime, detector, cooldown_sec=pickup_cooldown_sec, max_pickups=max_pickups_per_spot
-                )
-                tree_drops += got
-                # Give a silent first round one more try (some trees may need several hits);
-                # afterwards stop as soon as a round yields nothing.
-                if got == 0 and (round_idx >= 1 or tree_drops > 0):
-                    break
-            counters["pickups"] += tree_drops
-            if tree_drops > 0:
-                counters["trees"] += 1
-                trees_since_check += 1
-                misses_in_row = 0
-                runtime.log(f"砍到第 {counters['trees']} 棵树（本棵拾取 {tree_drops} 次）。")
-            else:
-                misses_in_row += 1
-                runtime.log("前方被挡住但没有掉落物，判定不是树，换个方向。")
-            adapter.hold("backward", 0.35)
-            turn_camera_deg(runtime, 70.0 * turn_sign)
+            spent_in_row += 1
+            runtime.log("这棵树挥斧后没有掉碎木/树胶，判定今天已砍过，换下一棵。")
+            if spent_in_row >= 5:
+                runtime.log(f"「{zone.name}」连续 5 棵都已砍过，判定本片林区今天已砍完。")
+                return "completed", player_name, True
 
-        if misses_in_row and misses_in_row % 4 == 0:
-            turn_sign = -turn_sign
+        # Step back and look away so the next pick is a different tree.
+        adapter.hold("backward", 0.35)
+        turn_camera_deg(runtime, 110.0 * turn_sign)
+        turn_sign = -turn_sign
 
-        # Periodically make sure we are still inside the grove; walk back to its centre if not.
-        if trees_since_check >= 4 or misses_in_row >= 6:
+        if trees_since_check >= 4:
             trees_since_check = 0
             loc = locate_player_on_panorama(runtime, pano_bgr, player_name=player_name, close_on_finish=True)
             player_name = loc.get("player_name") or player_name
             xy = loc.get("xy")
             margin = 40.0
-            outside = xy is None or not (
+            if xy is None or not (
                 zone.x - margin <= xy[0] <= zone.x + zone.w + margin
                 and zone.y - margin <= xy[1] <= zone.y + zone.h + margin
-            )
-            if outside:
+            ):
                 runtime.log(f"已离开「{zone.name}」，返回林区中心。")
                 ok_nav, player_name = navigate_to_panorama_point(
                     runtime, adapter, pano_bgr, zone.center, player_name=player_name
                 )
                 if not ok_nav:
-                    return "left_zone", player_name
-            if misses_in_row >= 6:
-                misses_in_row = 0
+                    return "left_zone", player_name, False
 
-    return "completed", player_name
+    runtime.log(f"「{zone.name}」达到本片时间上限，转去下一片林区。")
+    return "completed", player_name, False
 
 
 def run_planet_map_chop(
@@ -472,10 +646,15 @@ def run_planet_map_chop(
     det = _build_pickup_detector() if (detector is None and auto_pickup) else detector
     adapter = runtime._foreground_input()
     tree_det = TreeDetectorAI()
-    if tree_det.ready:
-        runtime.log(f"已加载树木识别模型（{tree_det.backend}），林区内会先瞄准最近的树再走过去。")
-    else:
-        runtime.log("未找到树木识别模型 resource/model/tree/tree_det.onnx，林区内使用撞树模式。")
+    axe_hud = AxeHud()
+    if not tree_det.ready:
+        adapter.release()
+        runtime.log("未找到树木识别模型 resource/model/tree/tree_det.onnx，无法自动砍树。")
+        return AutoChopResult(succeeded=False, spots_visited=0, swings=0, pickups=0, eats=0, stop_reason="missing_tree_model")
+    runtime.log(
+        f"已加载树木识别模型（{tree_det.backend}）；"
+        + ("已录入斧头图标，可自动切换斧头。" if axe_hud.wheel_ready else "未录入斧头图标，手上不是斧头时会提示手动切换。")
+    )
     spots_visited = 0
     swings = 0
     pickups = 0
@@ -499,7 +678,13 @@ def run_planet_map_chop(
             )
 
         cur_xy: tuple[float, float] = loc0["xy"]
-        ordered = order_zones_nearest(chop_zones, cur_xy)
+        skipped = [z for z in chop_zones if zone_done_today(z.id)]
+        if skipped:
+            runtime.log("今天已砍完、跳过的林区：" + "、".join(z.name for z in skipped) + "（每天 06:00 刷新）。")
+        pending = [z for z in chop_zones if z not in skipped]
+        if not pending:
+            runtime.log("所有林区今天都已砍完。")
+        ordered = order_zones_nearest(pending, cur_xy)
         runtime.log(f"自动砍树（地图标注模式）已启动：共 {len(ordered)} 片林区。")
 
         for idx, zone in enumerate(ordered):
@@ -535,10 +720,10 @@ def run_planet_map_chop(
                 continue
 
             area_spots = max(1.0, (zone.w * zone.h) / max(144.0, px_per_spot * px_per_spot))
-            budget = max(45.0, min(300.0, area_spots * 10.0))
-            runtime.log(f"进入「{zone.name}」开始撞树砍伐（本片最多 {budget:.0f} 秒）...")
+            budget = max(60.0, min(420.0, area_spots * 15.0))
+            runtime.log(f"进入「{zone.name}」开始寻找未砍过的树（本片最多 {budget:.0f} 秒）...")
             zone_counters = {"swings": 0, "pickups": 0, "eats": 0, "spots": 0, "trees": 0}
-            z_reason, player_name = _bump_chop_zone(
+            z_reason, player_name, exhausted = _chop_zone(
                 runtime,
                 adapter,
                 fv,
@@ -546,8 +731,8 @@ def run_planet_map_chop(
                 zone,
                 map_data.pano_bgr,
                 player_name=player_name,
-                swings_per_spot=swings_per_spot,
                 swing_interval_sec=swing_interval_ms / 1000.0,
+                swings_per_tree=swings_per_spot,
                 auto_eat=auto_eat,
                 slow_walk=slow_walk,
                 pickup_cooldown_sec=pickup_cooldown_ms / 1000.0,
@@ -555,15 +740,17 @@ def run_planet_map_chop(
                 time_budget_sec=budget,
                 counters=zone_counters,
                 tree_det=tree_det,
+                axe_hud=axe_hud,
             )
-            runtime.log(f"「{zone.name}」结束：砍到 {zone_counters['trees']} 棵树，挥斧 {zone_counters['swings']} 次。")
+            record_zone_result(zone.id, trees=zone_counters["trees"], done=exhausted)
+            runtime.log(f"「{zone.name}」结束：砍完 {zone_counters['trees']} 棵树，挥斧 {zone_counters['swings']} 次。")
             spots_visited += zone_counters["spots"]
             swings += zone_counters["swings"]
             pickups += zone_counters["pickups"]
             eats += zone_counters["eats"]
             zones_visited += 1
             cur_xy = zone.center
-            if z_reason == "manual_stop" or z_reason in _STAMINA_STOP_REASONS:
+            if z_reason in ("manual_stop", "no_axe") or z_reason in _STAMINA_STOP_REASONS:
                 stop_reason = z_reason
                 break
     except TaskStopped:
