@@ -469,7 +469,7 @@ def _edge_of_label(cx: float, cy: float, raw: str) -> str | None:
         return "east"
     if cy <= 96.0 or (cy <= 112.0 and any(g in raw for g in _ARROW_GLYPHS["north"])):
         return "north"
-    if cy >= 468.0 or (cy >= 455.0 and any(g in raw for g in _ARROW_GLYPHS["south"])):
+    if cy >= 488.0 or (cy >= 455.0 and any(g in raw for g in _ARROW_GLYPHS["south"])):
         return "south"
     for direction, glyphs in _ARROW_GLYPHS.items():
         if any(g in raw for g in glyphs):
@@ -507,12 +507,14 @@ def _extract_overhead_player_name(runtime: Any, frame: np.ndarray | None) -> str
 
 # Edge of the map border where the last scan saw the player's name as an off-screen pointer.
 _last_pointer_dir: str | None = None
+_last_pointer_xy: tuple[float, float] | None = None
 
 
 def _scan_map_player(runtime: Any, map_frame: np.ndarray, *, cached_name: str | None) -> tuple[tuple[float, float] | None, str | None, str | None]:
     """同时检查玩家昵称 OCR 与亮橙三角朝向箭头，返回 `(xy, mode, updated_name)`。"""
-    global _last_pointer_dir
+    global _last_pointer_dir, _last_pointer_xy
     _last_pointer_dir = None
+    _last_pointer_xy = None
     arrow_xy = detect_map_player_arrow(map_frame)
     sx, sy = 1280.0 / float(max(1, map_frame.shape[1])), 720.0 / float(max(1, map_frame.shape[0]))
     hits = _safe_ocr(runtime, MAP_OCR_ROI, map_frame)
@@ -521,14 +523,17 @@ def _scan_map_player(runtime: Any, map_frame: np.ndarray, *, cached_name: str | 
         for hit in hits:
             raw = "".join(str(getattr(hit, "text", "") or "").split())
             tok, pt = _clean_token(raw), _hit_center(hit)
-            if not tok or clean_cached not in tok or pt is None:
+            if not tok or pt is None:
                 continue
             cx, cy = pt[0] * sx, pt[1] * sy
-            if _is_excluded_map_pos(cx, cy):
-                continue
             edge = _edge_of_label(cx, cy, raw)
             if edge is not None:
-                _last_pointer_dir = _last_pointer_dir or edge  # pointer at the map border, not the character
+                # Pointer at the map border (may be clipped to part of the name), not the character.
+                if clean_cached in tok or tok in clean_cached:
+                    if _last_pointer_dir is None:
+                        _last_pointer_dir, _last_pointer_xy = edge, (cx, cy)
+                continue
+            if clean_cached not in tok or _is_excluded_map_pos(cx, cy):
                 continue
             return ((round(cx, 1), round(cy + MAP_NAME_TO_FEET_DY, 1)), "name", clean_cached)
         if not hits and callable(getattr(runtime, "find_text", None)):
@@ -558,7 +563,11 @@ def _scan_map_player(runtime: Any, map_frame: np.ndarray, *, cached_name: str | 
         if near:
             _, tok, cx, cy = min(near, key=lambda it: it[0])
             return ((round(cx, 1), round(cy + MAP_NAME_TO_FEET_DY, 1)), "name", tok)
-    return (arrow_xy, "arrow", clean_cached or None) if arrow_xy is not None else (None, None, clean_cached or None)
+    # With a known name, an orange blob alone is not trusted as the position (orange props,
+    # path tiles); only use it when the name has never been read.
+    if arrow_xy is not None and not clean_cached:
+        return (arrow_xy, "arrow", None)
+    return (None, None, clean_cached or None)
 
 
 def _viewport_mad(prev_bgr: np.ndarray, curr_bgr: np.ndarray) -> float:
@@ -681,9 +690,27 @@ def locate_player_on_map_4way(
             for _ in range(10):
                 if hint not in _SWIPE_BY_DIR or not _can_move(hint) or len(swipes) >= limit:
                     break
+                pointer_before = _last_pointer_xy
                 st, xy, mode = _step_and_scan(hint)
                 if st in ("found", "stopped", "map_closed"):
                     return st, xy, mode
+                if st == "edge":
+                    # The map is at its limit in that direction, so the character sits under the
+                    # bottom panel / top bar. The pointer gives its x (or y); push it past the
+                    # border by a typical depth.
+                    p = _last_pointer_xy or pointer_before
+                    if p is not None:
+                        ex, ey = p
+                        if hint == "south":
+                            ey = 560.0
+                        elif hint == "north":
+                            ey = 40.0
+                        elif hint == "west":
+                            ex = 40.0
+                        else:
+                            ex = 1240.0
+                        return "found", (round(ex, 1), round(ey, 1)), "pointer"
+                    break
                 if st != "ok":
                     break
                 # The pointer may slide to another edge (e.g. south -> east) as the view moves.
