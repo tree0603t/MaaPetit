@@ -171,6 +171,37 @@ def is_star_sea_island(bgr: np.ndarray | None, *, runtime: Any | None = None) ->
     return False
 
 
+def _heading_from_wide_arrow(cnt: np.ndarray) -> float | None:
+    """Heading of the map's player arrow: a wide, flat orange triangle above the cube.
+
+    The tip is the vertex with the largest interior angle (the one opposite the long base);
+    the heading is the direction from the base midpoint to that tip
+    (compass: N=0, E=90, S=180, W=270).
+    """
+    if len(cnt) < 3:
+        return None
+    try:
+        _, tri = cv2.minEnclosingTriangle(cnt.astype(np.float32))
+    except cv2.error:
+        return None
+    if tri is None:
+        return None
+    pts = tri.reshape(3, 2).astype(np.float64)
+    sides = [np.linalg.norm(pts[(i + 1) % 3] - pts[(i + 2) % 3]) for i in range(3)]  # side opposite vertex i
+    if min(sides) < 2.0:
+        return None
+    i = int(np.argmax(sides))
+    ordered = sorted(sides)
+    if ordered[2] / max(ordered[1], 1e-6) < 1.08:
+        return None  # near-equilateral: tip is ambiguous
+    tip = pts[i]
+    base_mid = (pts[(i + 1) % 3] + pts[(i + 2) % 3]) / 2.0
+    dx, dy = tip[0] - base_mid[0], tip[1] - base_mid[1]
+    if math.hypot(dx, dy) < 2.0:
+        return None
+    return round(math.degrees(math.atan2(dx, -dy)) % 360.0, 1)
+
+
 def _heading_from_arrow_contour(cnt: np.ndarray, local_cx: float, local_cy: float) -> float | None:
     """从亮橙等腰三角/凹尾箭头轮廓提取尖顶相对质心的罗盘朝向角（北=0°、东=90°、南=180°、西=270°）。"""
     peri = float(cv2.arcLength(cnt, True))
@@ -254,8 +285,15 @@ def _find_map_player_arrow_candidates(bgr: np.ndarray | None) -> list[tuple[floa
         ma, mb = float(np.median(aa[y + ys, x + xs])), float(np.median(bb_l[y + ys, x + xs]))
         if ms >= 175.0 and mv >= 185.0 and ma >= 142.0 and mb >= 168.0:
             lcx, lcy = float(xs.mean()), float(ys.mean())
-            heading = _heading_from_arrow_contour(cnt, lcx, lcy)
+            heading = _heading_from_wide_arrow(cnt)
+            if heading is None:
+                heading = _heading_from_arrow_contour(cnt, lcx, lcy)
             cands.append(((ma - 128.0) * ms * min(float(area), 240.0), x + lcx, y + lcy, heading))
+    if len(cands) > 1:
+        # Orange path tiles / UI bits can pass too; the real arrow scores far higher (larger,
+        # more saturated). Keep only candidates close to the best one's score.
+        top = max(c[0] for c in cands)
+        cands = [c for c in cands if c[0] >= 0.5 * top]
     return cands if 1 <= len(cands) <= 3 else []
 
 
