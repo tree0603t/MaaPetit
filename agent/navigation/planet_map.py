@@ -1171,6 +1171,7 @@ def navigate_to_panorama_point(
     attempt = 0
     last_turn_px = 0
     last_heading: float | None = None
+    prev_xy: tuple[float, float] | None = None  # where the last forward leg started
     while attempt < leg_budget:
         if getattr(runtime, "stopped", False):
             return (False, cur_name)
@@ -1207,17 +1208,30 @@ def navigate_to_panorama_point(
 
         bearing_deg = math.degrees(math.atan2(target_xy[0] - px, -(target_xy[1] - py))) % 360.0
         heading = loc.get("heading_deg")
-        _learn_yaw(last_turn_px, last_heading, heading, runtime)
+        estimated = False
+        if heading is None and prev_xy is not None and math.hypot(px - prev_xy[0], py - prev_xy[1]) >= 10.0:
+            # No arrow on the map: the last leg walked straight ahead, so its displacement is
+            # the camera's facing direction.
+            heading = math.degrees(math.atan2(px - prev_xy[0], -(py - prev_xy[1]))) % 360.0
+            estimated = True
+            if hasattr(runtime, "log"):
+                runtime.log(f"地图上没找到朝向箭头，按上一段的实际移动方向推算朝向（约 {heading:.0f}°）。")
+        if not estimated:
+            _learn_yaw(last_turn_px, last_heading, heading, runtime)
         last_turn_px = 0
-        last_heading = heading
+        last_heading = None if estimated else heading
+        walk_probe = heading is None
         if heading is not None:
             delta_deg = _shortest_signed_angle_deg(bearing_deg, float(heading))
             if abs(delta_deg) >= 6.0:
                 last_turn_px = turn_camera_deg(runtime, delta_deg)
         elif hasattr(runtime, "log"):
-            runtime.log("地图上未识别到角色朝向箭头，本段按当前视角直行。")
+            runtime.log("地图上未识别到角色朝向箭头，先按当前视角直走一小段，用移动方向推算朝向。")
+        prev_xy = (px, py)
 
         walk_sec = min(max_leg_sec, max(0.35, dist / max(15.0, px_per_sec)))
+        if walk_probe:
+            walk_sec = min(walk_sec, 1.5)
         elapsed = 0.0
         tick = 0.25
         prev_frame = runtime.capture()
