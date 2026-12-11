@@ -65,7 +65,8 @@
       "slow_walk": false,
       "pickup_cooldown_ms": 320,
       "max_pickups_per_spot": 6,
-      "px_per_spot": 36
+      "px_per_spot": 36,
+      "scope": "all"
     },
     "timeout": 900000
   },

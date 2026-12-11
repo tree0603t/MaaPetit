@@ -485,7 +485,10 @@
                 "mode": "planet_map"
               }
             }
-          }
+          },
+          "option": [
+            "AutoChop_Scope"
+          ]
         },
         {
           "name": "grid",
@@ -775,6 +778,36 @@
             "MaaPetit_CaptureTreeSamples": {
               "custom_action_param": {
                 "target": "flower"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AutoChop_Scope": {
+      "type": "select",
+      "label": "$option.AutoChop_Scope.label",
+      "description": "$option.AutoChop_Scope.description",
+      "default_case": "all",
+      "cases": [
+        {
+          "name": "all",
+          "label": "$option.AutoChop_Scope.case.all",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "scope": "all"
+              }
+            }
+          }
+        },
+        {
+          "name": "zones",
+          "label": "$option.AutoChop_Scope.case.zones",
+          "pipeline_override": {
+            "MaaPetit_AutoChop": {
+              "custom_action_param": {
+                "scope": "zones"
               }
             }
           }

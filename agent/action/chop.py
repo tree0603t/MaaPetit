@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import time
 
 import cv2
@@ -16,7 +17,6 @@ from maa.custom_action import CustomAction
 
 from action.farming_common import (
     ensure_stamina,
-    order_zones_nearest,
     parse_bool,
     parse_int,
     sweep_rectangle,
@@ -27,12 +27,11 @@ from daily.runtime import ROOT, Runtime
 from food_vision import FoodVision
 from daily.clock import server_day_key
 from tree_vision import AxeHud, TreeDetectorAI, bag_full_hit, pick_nearest_tree, wood_feed_hit
+from navigation.planet_trees import MapTree, cluster_trees, load_or_detect_trees, order_nearest
 from navigation.planet_map import (
-    PlanetZone,
     load_planet_map,
     locate_player_on_panorama,
     navigate_to_panorama_point,
-    select_waypoint_route,
     turn_camera_deg,
 )
 from registration import agent_action
@@ -310,6 +309,7 @@ CHOP_MEMORY_FILE = ROOT / "config" / "chop_memory.json"
 
 
 # ----------------------------------------------------------------------------- memory
+# Chopped trees keep a gash until the 06:00 refresh, so remember them per tree for the day.
 def _load_chop_memory() -> dict:
     try:
         data = json.loads(CHOP_MEMORY_FILE.read_text(encoding="utf-8"))
@@ -318,21 +318,21 @@ def _load_chop_memory() -> dict:
         return {}
 
 
-def zone_done_today(zone_id: str) -> bool:
-    day = _load_chop_memory().get(server_day_key(), {})
-    return bool(day.get(zone_id, {}).get("done"))
-
-
-def record_zone_result(zone_id: str, *, trees: int, done: bool) -> None:
-    today = server_day_key()
+def chopped_today() -> set[str]:
     mem = _load_chop_memory()
-    mem = {today: mem.get(today, {})}  # keep only today's record; it refreshes at 06:00
-    entry = mem[today].setdefault(zone_id, {"trees": 0, "done": False})
-    entry["trees"] = int(entry.get("trees", 0)) + int(trees)
-    entry["done"] = bool(entry.get("done")) or done
+    if mem.get("day") != server_day_key():
+        return set()
+    return set(mem.get("trees", []))
+
+
+def mark_chopped(tree_ids) -> None:
+    ids = chopped_today() | set(tree_ids)
     try:
         CHOP_MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CHOP_MEMORY_FILE.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+        CHOP_MEMORY_FILE.write_text(
+            json.dumps({"day": server_day_key(), "trees": sorted(ids)}, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
     except OSError:
         pass
 
@@ -501,15 +501,27 @@ def _chop_tree(runtime: Runtime, *, swing_interval_sec: float, counters: dict[st
     return "chopped"
 
 
-# ----------------------------------------------------------------------------- grove loop
-def _chop_zone(
+# ----------------------------------------------------------------------------- tree clusters
+CLUSTER_STAND_OFFSET_PX = 14.0
+RECHECK_EVERY_TREES = 5
+
+
+def _stand_point(tree: MapTree, from_xy: tuple[float, float]) -> tuple[float, float]:
+    """A spot just in front of `tree`, on the side we are coming from."""
+    dx, dy = from_xy[0] - tree.x, from_xy[1] - tree.y
+    d = math.hypot(dx, dy) or 1.0
+    return (tree.x + dx / d * CLUSTER_STAND_OFFSET_PX, tree.y + dy / d * CLUSTER_STAND_OFFSET_PX)
+
+
+def _chop_cluster(
     runtime: Runtime,
     adapter,
     food_vision,
     pickup_det,
-    zone: PlanetZone,
+    pending: list[MapTree],
     pano_bgr,
     *,
+    cur_xy: tuple[float, float],
     player_name: str | None,
     swing_interval_sec: float,
     swings_per_tree: int,
@@ -517,42 +529,55 @@ def _chop_zone(
     slow_walk: bool,
     pickup_cooldown_sec: float,
     max_pickups_per_spot: int,
-    time_budget_sec: float,
     counters: dict[str, int],
     tree_det: TreeDetectorAI,
     axe_hud: AxeHud,
-) -> tuple[str, str | None, bool]:
-    """Chop every unchopped tree of one grove. Returns (stop_reason, player_name, grove_exhausted)."""
-    deadline = time.monotonic() + time_budget_sec
+) -> tuple[str, str | None, tuple[float, float]]:
+    """Walk to a cluster of adjacent trees (map) and chop them one by one (screen).
+
+    Returns (stop_reason, player_name, last_known_xy). Trees are marked in today's memory as
+    they are chopped (or found already chopped).
+    """
+    todo = order_nearest(pending, cur_xy)
+    deadline = time.monotonic() + 40.0 + 25.0 * len(todo)
     spent_in_row = 0
     empty_scans = 0
-    trees_since_check = 0
+    since_check = 0
     turn_sign = 1
 
-    while time.monotonic() < deadline:
+    def goto_next() -> tuple[bool, str | None]:
+        target = todo[0]
+        ok, name = navigate_to_panorama_point(
+            runtime, adapter, pano_bgr, _stand_point(target, cur_xy), player_name=player_name
+        )
+        return ok, name
+
+    ok, player_name = goto_next()
+    if not ok:
+        return "unreachable", player_name, cur_xy
+    cur_xy = todo[0].xy
+
+    while todo and time.monotonic() < deadline:
         if runtime.stopped:
-            return "manual_stop", player_name, False
+            return "manual_stop", player_name, cur_xy
         ok, eats, reason = ensure_stamina(runtime, food_vision, auto_eat=auto_eat, task_label="自动砍树")
         counters["eats"] += eats
         if not ok:
-            return reason or "low_stamina", player_name, False
+            return reason or "low_stamina", player_name, cur_xy
         if not ensure_axe_equipped(runtime, adapter, axe_hud):
-            return "no_axe", player_name, False
+            return "no_axe", player_name, cur_xy
 
         if not _aim_at_nearest_tree(runtime, tree_det):
             empty_scans += 1
             if empty_scans >= 2:
-                runtime.log(f"「{zone.name}」周围已找不到未砍过的树。")
-                return "completed", player_name, True
-            runtime.log("附近没有未砍过的树，返回林区中心再找一圈。")
-            ok_nav, player_name = navigate_to_panorama_point(runtime, adapter, pano_bgr, zone.center, player_name=player_name)
-            if not ok_nav:
-                return "left_zone", player_name, False
+                break
+            ok, player_name = goto_next()
+            if not ok:
+                return "unreachable", player_name, cur_xy
             continue
         empty_scans = 0
 
         approach = _approach_tree(runtime, adapter, tree_det, slow_walk=slow_walk)
-        # Blocked before the tree is in reach = an obstacle (rock, fence, bush): sidestep and retry.
         detours = 0
         while approach == "blocked" and detours < 2 and not runtime.stopped:
             target = _find_target(runtime, tree_det)
@@ -568,12 +593,12 @@ def _chop_zone(
                 break
             approach = _approach_tree(runtime, adapter, tree_det, slow_walk=slow_walk)
         if runtime.stopped:
-            return "manual_stop", player_name, False
+            return "manual_stop", player_name, cur_xy
         counters["spots"] += 1
         if approach == "blocked":
             target = _find_target(runtime, tree_det)
             if target is None or not _is_close(target):
-                runtime.log("绕行两次仍被挡住，放弃这棵树。")
+                runtime.log("绕行两次仍被挡住，换一个方向找树。")
                 adapter.hold("backward", 0.35)
                 turn_camera_deg(runtime, 90.0 * turn_sign)
                 turn_sign = -turn_sign
@@ -589,43 +614,47 @@ def _chop_zone(
         full = bag_full_hit(runtime)
         if full:
             runtime.log(f"检测到提示「{full}」，背包空间不足，停止自动砍树。请清理背包后再运行。")
-            return "bag_full", player_name, False
+            return "bag_full", player_name, cur_xy
+
+        # The tree we just worked on is the pending one nearest to where we stood.
+        done = min(todo, key=lambda t: math.hypot(t.x - cur_xy[0], t.y - cur_xy[1]))
+        todo.remove(done)
+        mark_chopped([done.id])
+        cur_xy = done.xy
+        since_check += 1
         if outcome == "chopped":
             counters["trees"] += 1
-            trees_since_check += 1
             spent_in_row = 0
-            runtime.log(f"砍完第 {counters['trees']} 棵树（{zone.name}）。")
+            runtime.log(f"砍完第 {counters['trees']} 棵树，本组还剩 {len(todo)} 棵。")
         else:
             spent_in_row += 1
-            runtime.log("这棵树挥斧后没有掉碎木/树胶，判定今天已砍过，换下一棵。")
-            if spent_in_row >= 5:
-                runtime.log(f"「{zone.name}」连续 5 棵都已砍过，判定本片林区今天已砍完。")
-                return "completed", player_name, True
+            runtime.log(f"这棵挥斧后没有碎木/树胶，今天已砍过（本组还剩 {len(todo)} 棵）。")
+            if spent_in_row >= 4:
+                runtime.log("连续 4 棵都已砍过，判定本组今天已砍完。")
+                break
 
-        # Step back and look away so the next pick is a different tree.
-        adapter.hold("backward", 0.35)
-        turn_camera_deg(runtime, 110.0 * turn_sign)
+        adapter.hold("backward", 0.3)
+        turn_camera_deg(runtime, 100.0 * turn_sign)
         turn_sign = -turn_sign
 
-        if trees_since_check >= 4:
-            trees_since_check = 0
+        if todo and since_check >= RECHECK_EVERY_TREES:
+            since_check = 0
             loc = locate_player_on_panorama(runtime, pano_bgr, player_name=player_name, close_on_finish=True)
             player_name = loc.get("player_name") or player_name
-            xy = loc.get("xy")
-            margin = 40.0
-            if xy is None or not (
-                zone.x - margin <= xy[0] <= zone.x + zone.w + margin
-                and zone.y - margin <= xy[1] <= zone.y + zone.h + margin
-            ):
-                runtime.log(f"已离开「{zone.name}」，返回林区中心。")
-                ok_nav, player_name = navigate_to_panorama_point(
-                    runtime, adapter, pano_bgr, zone.center, player_name=player_name
-                )
-                if not ok_nav:
-                    return "left_zone", player_name, False
+            if loc.get("xy") is not None:
+                cur_xy = loc["xy"]
+                todo = order_nearest(todo, cur_xy)
+                if math.hypot(todo[0].x - cur_xy[0], todo[0].y - cur_xy[1]) > 45.0:
+                    runtime.log("离本组剩下的树有点远，用地图导航回去。")
+                    ok, player_name = goto_next()
+                    if not ok:
+                        return "unreachable", player_name, cur_xy
 
-    runtime.log(f"「{zone.name}」达到本片时间上限，转去下一片林区。")
-    return "completed", player_name, False
+    if todo and time.monotonic() >= deadline:
+        runtime.log(f"本组用时达到上限，还剩 {len(todo)} 棵，先去下一组。")
+    else:
+        mark_chopped(t.id for t in todo)  # exhausted: the rest are chopped already
+    return "completed", player_name, cur_xy
 
 
 def run_planet_map_chop(
@@ -641,52 +670,46 @@ def run_planet_map_chop(
     pickup_cooldown_ms: int = DEFAULT_PICKUP_COOLDOWN_MS,
     max_pickups_per_spot: int = DEFAULT_MAX_PICKUPS_PER_SPOT,
     px_per_spot: float = DEFAULT_PX_PER_SPOT,
+    scope: str = "all",
     food_vision: FoodVision | None = None,
     detector: PickupDetector | None = None,
 ) -> AutoChopResult:
-    """Navigate across all enabled `chop` zones in `config/planet_map.json` and chop each grove."""
+    """Chop every tree found on the planet map, cluster by cluster, nearest first."""
+    def fail(reason: str) -> AutoChopResult:
+        return AutoChopResult(succeeded=False, spots_visited=0, swings=0, pickups=0, eats=0, stop_reason=reason)
+
     map_data = load_planet_map(ROOT / "config")
     if map_data is None:
-        runtime.log("未找到 config/planet_map.json 或全景图，请先运行「扫描星球全图」或在「星球路线」工作台导入并保存。")
-        return AutoChopResult(
-            succeeded=False,
-            spots_visited=0,
-            swings=0,
-            pickups=0,
-            eats=0,
-            stop_reason="missing_planet_map",
-        )
+        runtime.log("未找到 config/planet_map.json 或全景图，请先运行「扫描星球全图」。")
+        return fail("missing_planet_map")
 
-    chop_zones = [z for z in map_data.zones if z.enabled and z.kind == "chop"]
-    if not chop_zones:
-        runtime.log("planet_map.json 中没有已启用的「砍树林区」，请在「星球路线」工作台框选后保存。")
-        return AutoChopResult(
-            succeeded=False,
-            spots_visited=0,
-            swings=0,
-            pickups=0,
-            eats=0,
-            stop_reason="no_chop_zones",
-        )
+    trees = load_or_detect_trees(ROOT / "config", map_data.pano_bgr, map_data.image_file)
+    if scope == "zones":
+        zones = [z for z in map_data.zones if z.enabled and z.kind == "chop"]
+        m = 25.0
+        trees = [
+            t for t in trees
+            if any(z.x - m <= t.x <= z.x + z.w + m and z.y - m <= t.y <= z.y + z.h + m for z in zones)
+        ]
+    if not trees:
+        runtime.log("没有在地图上识别到树（或所选林区内没有树），请先运行「扫描星球全图」。")
+        return fail("no_trees")
+    done_ids = chopped_today()
+    pending_all = [t for t in trees if t.id not in done_ids]
+    runtime.log(f"地图上识别到 {len(trees)} 棵树，今天已砍 {len(trees) - len(pending_all)} 棵，待砍 {len(pending_all)} 棵（06:00 刷新）。")
+    if not pending_all:
+        return AutoChopResult(succeeded=True, spots_visited=0, swings=0, pickups=0, eats=0, stop_reason="completed")
 
+    tree_det = TreeDetectorAI()
+    if not tree_det.ready:
+        runtime.log("未找到树木识别模型 resource/model/tree/tree_det.onnx，无法自动砍树。")
+        return fail("missing_tree_model")
+    axe_hud = AxeHud()
     fv = FoodVision() if food_vision is None else food_vision
     det = _build_pickup_detector() if (detector is None and auto_pickup) else detector
     adapter = runtime._foreground_input()
-    tree_det = TreeDetectorAI()
-    axe_hud = AxeHud()
-    if not tree_det.ready:
-        adapter.release()
-        runtime.log("未找到树木识别模型 resource/model/tree/tree_det.onnx，无法自动砍树。")
-        return AutoChopResult(succeeded=False, spots_visited=0, swings=0, pickups=0, eats=0, stop_reason="missing_tree_model")
-    runtime.log(
-        f"已加载树木识别模型（{tree_det.backend}）；"
-        + ("已录入斧头图标，可自动切换斧头。" if axe_hud.wheel_ready else "未录入斧头图标，手上不是斧头时会提示手动切换。")
-    )
-    spots_visited = 0
-    swings = 0
-    pickups = 0
-    eats = 0
-    zones_visited = 0
+    counters = {"swings": 0, "pickups": 0, "eats": 0, "spots": 0, "trees": 0}
+    clusters_done = 0
     stop_reason = "completed"
     player_name: str | None = None
 
@@ -695,68 +718,26 @@ def run_planet_map_chop(
         player_name = loc0.get("player_name")
         if not loc0.get("found") or loc0.get("xy") is None:
             runtime.log("无法将当前大地图定位配准到全景图，请确认视角未极端缩放或重新扫描全图。")
-            return AutoChopResult(
-                succeeded=False,
-                spots_visited=0,
-                swings=0,
-                pickups=0,
-                eats=0,
-                stop_reason=str(loc0.get("reason") or "locate_failed"),
-            )
-
+            return fail(str(loc0.get("reason") or "locate_failed"))
         cur_xy: tuple[float, float] = loc0["xy"]
-        skipped = [z for z in chop_zones if zone_done_today(z.id)]
-        if skipped:
-            runtime.log("今天已砍完、跳过的林区：" + "、".join(z.name for z in skipped) + "（每天 06:00 刷新）。")
-        pending = [z for z in chop_zones if z not in skipped]
-        if not pending:
-            runtime.log("所有林区今天都已砍完。")
-        ordered = order_zones_nearest(pending, cur_xy)
-        runtime.log(f"自动砍树（地图标注模式）已启动：共 {len(ordered)} 片林区。")
 
-        for idx, zone in enumerate(ordered):
-            if runtime.stopped:
-                stop_reason = "manual_stop"
-                break
-
-            route = select_waypoint_route(cur_xy, zone.entry_bottom_left, map_data.waypoints)
-            runtime.log(f"[{idx + 1}/{len(ordered)}] 正在前往「{zone.name}」（路径 {len(route)} 段）...")
-
-            arrived = True
-            for pt in route:
-                if runtime.stopped:
-                    stop_reason = "manual_stop"
-                    arrived = False
-                    break
-                ok, player_name = navigate_to_panorama_point(
-                    runtime,
-                    adapter,
-                    map_data.pano_bgr,
-                    pt,
-                    player_name=player_name,
-                )
-                if not ok:
-                    arrived = False
-                    break
-
-            if runtime.stopped:
-                stop_reason = "manual_stop"
-                break
-            if not arrived:
-                runtime.log(f"未能到达「{zone.name}」，跳过该林区继续下一片。")
+        clusters = [c for c in cluster_trees(pending_all)]
+        while clusters and not runtime.stopped:
+            clusters.sort(key=lambda c: min(math.hypot(t.x - cur_xy[0], t.y - cur_xy[1]) for t in c))
+            cluster = clusters.pop(0)
+            done_ids = chopped_today()
+            pending = [t for t in cluster if t.id not in done_ids]
+            if not pending:
                 continue
-
-            area_spots = max(1.0, (zone.w * zone.h) / max(144.0, px_per_spot * px_per_spot))
-            budget = max(60.0, min(420.0, area_spots * 15.0))
-            runtime.log(f"进入「{zone.name}」开始寻找未砍过的树（本片最多 {budget:.0f} 秒）...")
-            zone_counters = {"swings": 0, "pickups": 0, "eats": 0, "spots": 0, "trees": 0}
-            z_reason, player_name, exhausted = _chop_zone(
+            runtime.log(f"前往下一组树（{len(pending)} 棵，剩余 {len(clusters)} 组）...")
+            reason, player_name, cur_xy = _chop_cluster(
                 runtime,
                 adapter,
                 fv,
                 det,
-                zone,
+                pending,
                 map_data.pano_bgr,
+                cur_xy=cur_xy,
                 player_name=player_name,
                 swing_interval_sec=swing_interval_ms / 1000.0,
                 swings_per_tree=swings_per_spot,
@@ -764,49 +745,46 @@ def run_planet_map_chop(
                 slow_walk=slow_walk,
                 pickup_cooldown_sec=pickup_cooldown_ms / 1000.0,
                 max_pickups_per_spot=max_pickups_per_spot,
-                time_budget_sec=budget,
-                counters=zone_counters,
+                counters=counters,
                 tree_det=tree_det,
                 axe_hud=axe_hud,
             )
-            record_zone_result(zone.id, trees=zone_counters["trees"], done=exhausted)
-            runtime.log(f"「{zone.name}」结束：砍完 {zone_counters['trees']} 棵树，挥斧 {zone_counters['swings']} 次。")
-            spots_visited += zone_counters["spots"]
-            swings += zone_counters["swings"]
-            pickups += zone_counters["pickups"]
-            eats += zone_counters["eats"]
-            zones_visited += 1
-            cur_xy = zone.center
-            if z_reason in ("manual_stop", "no_axe", "bag_full") or z_reason in _STAMINA_STOP_REASONS:
-                stop_reason = z_reason
+            clusters_done += 1
+            if reason == "unreachable":
+                runtime.log("走不到这一组树（可能被地形挡住），先跳过。")
+                continue
+            if reason in ("manual_stop", "no_axe", "bag_full") or reason in _STAMINA_STOP_REASONS:
+                stop_reason = reason
                 break
+        if runtime.stopped:
+            stop_reason = "manual_stop"
     except TaskStopped:
         stop_reason = "manual_stop"
     finally:
         adapter.release()
         tree_det.close()
 
+    summary = (
+        f"砍完 {counters['trees']} 棵树，走访 {clusters_done} 组，挥斧 {counters['swings']} 次，"
+        f"拾取 {counters['pickups']} 次，进食 {counters['eats']} 次"
+    )
     if stop_reason == "manual_stop":
-        runtime.log(
-            f"自动砍树已停止（已巡检 {zones_visited} 片林区 / {spots_visited} 点，挥斧 {swings} 次，拾取 {pickups} 次，进食 {eats} 次）。"
-        )
+        runtime.log(f"自动砍树已停止（{summary}）。")
     elif stop_reason in _STAMINA_STOP_REASONS:
-        runtime.log(
-            f"自动砍树因体力/食物原因安全结束（{stop_reason}，已巡检 {zones_visited} 片林区 / {spots_visited} 点，挥斧 {swings} 次，拾取 {pickups} 次）。"
-        )
+        runtime.log(f"自动砍树因体力/食物原因安全结束（{stop_reason}，{summary}）。")
+    elif stop_reason in ("no_axe", "bag_full"):
+        runtime.log(f"自动砍树提前结束（{stop_reason}，{summary}）。")
     else:
-        runtime.log(
-            f"自动砍树完成：共巡检 {zones_visited} 片林区 / {spots_visited} 点，挥斧 {swings} 次，拾取 {pickups} 次，进食 {eats} 次。"
-        )
+        runtime.log(f"自动砍树完成：{summary}。")
 
     return AutoChopResult(
         succeeded=stop_reason in {"completed", "manual_stop"},
-        spots_visited=spots_visited,
-        swings=swings,
-        pickups=pickups,
-        eats=eats,
+        spots_visited=counters["spots"],
+        swings=counters["swings"],
+        pickups=counters["pickups"],
+        eats=counters["eats"],
         stop_reason=stop_reason,
-        zones_visited=zones_visited,
+        zones_visited=clusters_done,
     )
 
 
@@ -869,6 +847,7 @@ class AutoChopAction(CustomAction):
                 pickup_cooldown_ms=pickup_cooldown_ms,
                 max_pickups_per_spot=max_pickups_per_spot,
                 px_per_spot=px_per_spot,
+                scope="zones" if str(params.get("scope", "all")).strip().lower() == "zones" else "all",
             )
 
         from telemetry import record_task_metrics

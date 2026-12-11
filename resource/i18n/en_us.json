@@ -352,10 +352,10 @@
   "option.AutoWater_SlowWalk.label": "Slow-Walk Alignment (Hold LCtrl)",
   "option.AutoWater_SlowWalk.description": "Hold the slow-walk key (LCtrl) while stepping for finer control; increase step timings accordingly when enabled.",
   "task.auto_chop.label": "Auto-Chop",
-  "task.auto_chop.description": "Supports Planet Map Route mode (navigates across chop groves in planet_map.json) and Fixed Grid Sweep mode; equip the axe first.",
+  "task.auto_chop.description": "Planet-map mode finds every tree on the scanned panorama, visits clusters nearest-first, aims/approaches/swings with on-screen detection, remembers chopped trees for the day (06:00 reset) and switches to the axe via the tool wheel. Grid mode sweeps the current grove in place.",
   "option.AutoChop_Mode.label": "Chopping Mode",
-  "option.AutoChop_Mode.description": "Navigate across annotated chop groves from Planet Route Workbench or sweep one rectangular grove in place.",
-  "option.AutoChop_Mode.case.planet_map": "Planet Map Route (Recommended)",
+  "option.AutoChop_Mode.description": "Chop trees found on the panorama one by one, or sweep a grid at the current spot.",
+  "option.AutoChop_Mode.case.planet_map": "Planet map, tree by tree (recommended)",
   "option.AutoChop_Mode.case.grid": "Fixed Grid Sweep (In-Place)",
   "option.AutoChop_GridSize.label": "Grove Grid Size",
   "option.AutoChop_GridSize.description": "Number of parallel strips (rows) and stops per strip (cols) to sweep, from 1 to 30.",
@@ -397,5 +397,9 @@
   "option.CaptureTreeSamples_Target.label": "Capture target",
   "option.CaptureTreeSamples_Target.description": "Selects the sub-folder (tree / flower) so each set can be reviewed and balanced.",
   "option.CaptureTreeSamples_Target.case.tree": "Trees (for chopping)",
-  "option.CaptureTreeSamples_Target.case.flower": "Flowers (for watering)"
+  "option.CaptureTreeSamples_Target.case.flower": "Flowers (for watering)",
+  "option.AutoChop_Scope.label": "Chop scope",
+  "option.AutoChop_Scope.description": "Whole island: every tree found on the panorama. Groves only: trees inside the chop zones marked in the route workbench (25 px margin).",
+  "option.AutoChop_Scope.case.all": "Whole island (recommended)",
+  "option.AutoChop_Scope.case.zones": "Marked groves only"
 }

@@ -352,10 +352,10 @@
   "option.AutoWater_SlowWalk.label": "开启慢走对齐（按住 LCtrl）",
   "option.AutoWater_SlowWalk.description": "移动时自动按住慢走键（LCtrl），步幅更细更稳；开启后需适当调大步进毫秒数。",
   "task.auto_chop.label": "自动砍树",
-  "task.auto_chop.description": "支持「星球地图标注巡航」（前往星球路线工作台标注的砍树林区依次挥斧并拾取木材）与「固定网格巡航」（从当前站位按矩形林地巡检）；请先手持斧头再启动。",
+  "task.auto_chop.description": "「星球地图逐棵砍伐」会在扫描好的全景图上识别每一棵树，从当前位置起按最近顺序一组一组走过去，用画面识别对准、走近、挥斧，并按天记住已砍过的树（06:00 刷新）；手上不是斧头时会自动从工具轮盘切换。也可选「固定网格巡航」在当前林地原地巡检。",
   "option.AutoChop_Mode.label": "运行模式",
-  "option.AutoChop_Mode.description": "选择按「星球路线工作台」标注的砍树林区跨区砍伐，还是在当前林地原地按网格巡检。",
-  "option.AutoChop_Mode.case.planet_map": "星球地图标注巡航（推荐 · 适配多片林区）",
+  "option.AutoChop_Mode.description": "选择按全景图识别出的树逐棵砍伐，还是在当前林地原地按网格巡检。",
+  "option.AutoChop_Mode.case.planet_map": "星球地图逐棵砍伐（推荐）",
   "option.AutoChop_Mode.case.grid": "固定矩形网格巡航（原地起跑）",
   "option.AutoChop_GridSize.label": "林区网格尺寸",
   "option.AutoChop_GridSize.description": "设置林区的列数（横向条数）和每列停靠点数，范围 1~30。",
@@ -397,5 +397,9 @@
   "option.CaptureTreeSamples_Target.label": "采集目标",
   "option.CaptureTreeSamples_Target.description": "决定截图存入哪个文件夹（tree / flower），便于分别检查和平衡数据。",
   "option.CaptureTreeSamples_Target.case.tree": "树木（砍树用）",
-  "option.CaptureTreeSamples_Target.case.flower": "花卉（浇花用）"
+  "option.CaptureTreeSamples_Target.case.flower": "花卉（浇花用）",
+  "option.AutoChop_Scope.label": "砍树范围",
+  "option.AutoChop_Scope.description": "全岛：砍全景图上识别到的所有树；仅林区：只砍「星球路线」工作台里标注的砍树林区内（含边缘 25px）的树。",
+  "option.AutoChop_Scope.case.all": "全岛所有树（推荐）",
+  "option.AutoChop_Scope.case.zones": "仅标注林区内的树"
 }
