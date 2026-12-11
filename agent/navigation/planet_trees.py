@@ -26,6 +26,9 @@ TREES_FILE = "planet_trees.json"
 _KINDS = ("green", "pink", "dark")
 _THRESHOLDS = {"green": 0.62, "pink": 0.62, "dark": 0.55}
 _MIN_SEPARATION = 10.0
+# Only obvious rows / blocks are real trees on the map; lone or paired blocks are mostly
+# decorations or colour look-alikes (user review of the first map pass).
+MIN_ROW_TREES = 3
 
 
 @dataclass(frozen=True)
@@ -90,7 +93,8 @@ def detect_map_trees(pano_bgr: np.ndarray) -> list[MapTree]:
         if all(math.hypot(c[0] - k[0], c[1] - k[1]) > _MIN_SEPARATION for k in kept):
             kept.append(c)
     kept.sort(key=lambda c: (round(c[1] / 10), c[0]))
-    return [MapTree(id=f"t{int(round(x))}_{int(round(y))}", x=round(x, 1), y=round(y, 1), kind=k) for x, y, _, k in kept]
+    trees = [MapTree(id=f"t{int(round(x))}_{int(round(y))}", x=round(x, 1), y=round(y, 1), kind=k) for x, y, _, k in kept]
+    return [t for group in cluster_trees(trees) if len(group) >= MIN_ROW_TREES for t in group]
 
 
 def load_or_detect_trees(config_dir: Path, pano_bgr: np.ndarray, image_file: str) -> list[MapTree]:
@@ -100,7 +104,11 @@ def load_or_detect_trees(config_dir: Path, pano_bgr: np.ndarray, image_file: str
     stamp = int(img_path.stat().st_mtime) if img_path.is_file() else 0
     try:
         raw = json.loads(cache.read_text(encoding="utf-8"))
-        if raw.get("image_file") == image_file and int(raw.get("image_mtime", -1)) == stamp:
+        if (
+            raw.get("version") == 2
+            and raw.get("image_file") == image_file
+            and int(raw.get("image_mtime", -1)) == stamp
+        ):
             return [MapTree(**t) for t in raw.get("trees", [])]
     except (OSError, ValueError, TypeError):
         pass
@@ -109,7 +117,7 @@ def load_or_detect_trees(config_dir: Path, pano_bgr: np.ndarray, image_file: str
         cache.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
                     "image_file": image_file,
                     "image_mtime": stamp,
                     "trees": [t.__dict__ for t in trees],
