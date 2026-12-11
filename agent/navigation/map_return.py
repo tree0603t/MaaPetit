@@ -441,7 +441,7 @@ def _edge_of_label(cx: float, cy: float, raw: str) -> str | None:
 
 def detect_offscreen_player_dir(runtime: Any, map_frame: np.ndarray | None, *, player_name: str | None = None) -> str | None:
     """检测 `M` 地图四向边缘离屏方向标签（`◀`西 / `▶`东 / `▲`北 / `▼`南）。"""
-    hits = _safe_ocr(runtime, (0, 55, 1280, 445), map_frame)
+    hits = _safe_ocr(runtime, MAP_OCR_ROI, map_frame)
     if not hits or map_frame is None:
         return None
     sx, sy = 1280.0 / float(max(1, map_frame.shape[1])), 720.0 / float(max(1, map_frame.shape[0]))
@@ -467,8 +467,14 @@ def _extract_overhead_player_name(runtime: Any, frame: np.ndarray | None) -> str
     return next((t for h in _safe_ocr(runtime, OVERHEAD_NAME_ROI, frame) if not _is_excluded_name(t := _clean_token(getattr(h, "text", "")), max_len=8)), None)
 
 
+# Edge of the map border where the last scan saw the player's name as an off-screen pointer.
+_last_pointer_dir: str | None = None
+
+
 def _scan_map_player(runtime: Any, map_frame: np.ndarray, *, cached_name: str | None) -> tuple[tuple[float, float] | None, str | None, str | None]:
     """同时检查玩家昵称 OCR 与亮橙三角朝向箭头，返回 `(xy, mode, updated_name)`。"""
+    global _last_pointer_dir
+    _last_pointer_dir = None
     arrow_xy = detect_map_player_arrow(map_frame)
     sx, sy = 1280.0 / float(max(1, map_frame.shape[1])), 720.0 / float(max(1, map_frame.shape[0]))
     hits = _safe_ocr(runtime, MAP_OCR_ROI, map_frame)
@@ -480,8 +486,12 @@ def _scan_map_player(runtime: Any, map_frame: np.ndarray, *, cached_name: str | 
             if not tok or clean_cached not in tok or pt is None:
                 continue
             cx, cy = pt[0] * sx, pt[1] * sy
-            if _is_excluded_map_pos(cx, cy) or _edge_of_label(cx, cy, raw) is not None:
-                continue  # off-screen pointer at the map border, not the character
+            if _is_excluded_map_pos(cx, cy):
+                continue
+            edge = _edge_of_label(cx, cy, raw)
+            if edge is not None:
+                _last_pointer_dir = _last_pointer_dir or edge  # pointer at the map border, not the character
+                continue
             return ((round(cx, 1), round(cy + MAP_NAME_TO_FEET_DY, 1)), "name", clean_cached)
         if not hits and callable(getattr(runtime, "find_text", None)):
             try:
@@ -627,20 +637,29 @@ def locate_player_on_map_4way(
         if not callable(swipe_fn) or limit <= 0:
             return _res(False, "not_found", None, None, name, swipes, frame=cur, map_open=not close_on_finish)
 
-        # Phase A：名字被挤到地图边缘时是「指路标签」，按它的方向滑图（最多 8 步，每步重新判断方向，撞边即停）。
-        hint_dir = detect_offscreen_player_dir(runtime, cur, player_name=name)
-        for _ in range(8):
-            if hint_dir not in _SWIPE_BY_DIR or not _can_move(hint_dir):
-                break
-            st, xy, mode = _step_and_scan(hint_dir)
+        # Phase A：名字被挤到地图边缘时是「指路标签」，跟着它指的方向滑图，每步重新读标签，撞边即停。
+        def _follow_pointer(first_dir: str | None) -> tuple[str, tuple[float, float] | None, str | None]:
+            hint = first_dir
+            for _ in range(10):
+                if hint not in _SWIPE_BY_DIR or not _can_move(hint) or len(swipes) >= limit:
+                    break
+                st, xy, mode = _step_and_scan(hint)
+                if st in ("found", "stopped", "map_closed"):
+                    return st, xy, mode
+                if st != "ok":
+                    break
+                # The pointer may slide to another edge (e.g. south -> east) as the view moves.
+                hint = _last_pointer_dir or detect_offscreen_player_dir(runtime, cur, player_name=name)
+            return "lost", None, None
+
+        def _finish(st: str, xy, mode):
             if st == "found":
                 return _res(True, "ok", xy, mode, name, swipes, frame=cur, map_open=not close_on_finish)
-            if st in ("stopped", "map_closed"):
-                return _res(False, st, None, None, name, swipes, frame=cur if map_still_open else None, map_open=map_still_open and not close_on_finish)
-            if st != "ok":
-                break
-            # The border pointer may switch edge (e.g. east -> south) as the view slides.
-            hint_dir = detect_offscreen_player_dir(runtime, cur, player_name=name) or hint_dir
+            return _res(False, st, None, None, name, swipes, frame=cur if map_still_open else None, map_open=map_still_open and not close_on_finish)
+
+        st, xy, mode = _follow_pointer(_last_pointer_dir or detect_offscreen_player_dir(runtime, cur, player_name=name))
+        if st != "lost":
+            return _finish(st, xy, mode)
 
         # Phase B：多环 2D 螺旋扩展扫描（S1 -> W1 -> N2 -> E2 -> S3 -> W3 ...），撞边自动剪枝避免空耗。
         seg_idx = 0
@@ -654,10 +673,13 @@ def locate_player_on_map_4way(
                 if len(swipes) >= limit or not _can_move(direction):
                     break
                 st, xy, mode = _step_and_scan(direction)
-                if st == "found":
-                    return _res(True, "ok", xy, mode, name, swipes, frame=cur, map_open=not close_on_finish)
-                if st in ("stopped", "map_closed"):
-                    return _res(False, st, None, None, name, swipes, frame=cur if map_still_open else None, map_open=map_still_open and not close_on_finish)
+                if st in ("found", "stopped", "map_closed"):
+                    return _finish(st, xy, mode)
+                if st == "ok" and _last_pointer_dir:
+                    # The name pointer showed up at the border: follow it instead of spiralling.
+                    pst, xy, mode = _follow_pointer(_last_pointer_dir)
+                    if pst != "lost":
+                        return _finish(pst, xy, mode)
                 if st == "ok":
                     moved_in_leg = True
                 else:
