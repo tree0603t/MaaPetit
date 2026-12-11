@@ -26,7 +26,7 @@ from daily.exploration import PICKUP_LABEL_HARVEST, PICKUP_LABEL_PICK, PickupDet
 from daily.runtime import ROOT, Runtime
 from food_vision import FoodVision
 from daily.clock import server_day_key
-from tree_vision import AxeHud, TreeDetectorAI, pick_nearest_tree, wood_feed_hit
+from tree_vision import AxeHud, TreeDetectorAI, bag_full_hit, pick_nearest_tree, wood_feed_hit
 from navigation.planet_map import (
     PlanetZone,
     load_planet_map,
@@ -552,9 +552,32 @@ def _chop_zone(
         empty_scans = 0
 
         approach = _approach_tree(runtime, adapter, tree_det, slow_walk=slow_walk)
+        # Blocked before the tree is in reach = an obstacle (rock, fence, bush): sidestep and retry.
+        detours = 0
+        while approach == "blocked" and detours < 2 and not runtime.stopped:
+            target = _find_target(runtime, tree_det)
+            if target is not None and _is_close(target):
+                break
+            detours += 1
+            side = "left" if (detours + (turn_sign > 0)) % 2 else "right"
+            runtime.log(f"前方有障碍物挡住去路，后退并向{'左' if side == 'left' else '右'}绕行（第 {detours} 次）。")
+            adapter.hold("backward", 0.4)
+            adapter.hold(side, 0.7)
+            if not _aim_at_nearest_tree(runtime, tree_det, scan_turns=0):
+                approach = "lost"
+                break
+            approach = _approach_tree(runtime, adapter, tree_det, slow_walk=slow_walk)
         if runtime.stopped:
             return "manual_stop", player_name, False
         counters["spots"] += 1
+        if approach == "blocked":
+            target = _find_target(runtime, tree_det)
+            if target is None or not _is_close(target):
+                runtime.log("绕行两次仍被挡住，放弃这棵树。")
+                adapter.hold("backward", 0.35)
+                turn_camera_deg(runtime, 90.0 * turn_sign)
+                turn_sign = -turn_sign
+                continue
         if approach in ("lost", "timeout"):
             turn_camera_deg(runtime, 45.0 * turn_sign)
             continue
@@ -563,6 +586,10 @@ def _chop_zone(
         counters["pickups"] += _collect_drops(
             runtime, pickup_det, cooldown_sec=pickup_cooldown_sec, max_pickups=max_pickups_per_spot
         )
+        full = bag_full_hit(runtime)
+        if full:
+            runtime.log(f"检测到提示「{full}」，背包空间不足，停止自动砍树。请清理背包后再运行。")
+            return "bag_full", player_name, False
         if outcome == "chopped":
             counters["trees"] += 1
             trees_since_check += 1
@@ -750,7 +777,7 @@ def run_planet_map_chop(
             eats += zone_counters["eats"]
             zones_visited += 1
             cur_xy = zone.center
-            if z_reason in ("manual_stop", "no_axe") or z_reason in _STAMINA_STOP_REASONS:
+            if z_reason in ("manual_stop", "no_axe", "bag_full") or z_reason in _STAMINA_STOP_REASONS:
                 stop_reason = z_reason
                 break
     except TaskStopped:

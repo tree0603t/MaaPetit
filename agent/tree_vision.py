@@ -225,21 +225,26 @@ class AxeHud:
         return self.axe_score(frame) >= 0.80
 
     def find_wheel_axe(self, frame: np.ndarray, roi=(330, 80, 620, 560)) -> tuple[int, int] | None:
-        """Locate the player's axe slot in the open Tab wheel (template recorded by the user)."""
+        """Locate the axe ("镐斧") slot in the open Tab wheel.
+
+        Grayscale matching so the slot is found both idle (cream disc) and hovered (yellow
+        disc). Calibrated on the user's recording: open-wheel frames score 0.70-1.00,
+        closed-wheel frames <= 0.47.
+        """
         if self._wheel_icon is None or frame is None:
             return None
         rx, ry, rw, rh = roi
-        crop = frame[ry : ry + rh, rx : rx + rw]
+        crop = cv2.cvtColor(frame[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY)
+        icon = cv2.cvtColor(self._wheel_icon, cv2.COLOR_BGR2GRAY)
         best, best_xy = 0.0, None
         for scale in (0.85, 0.92, 1.0, 1.08, 1.16):
-            tpl = cv2.resize(self._wheel_icon, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            tpl = cv2.resize(icon, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
             if tpl.shape[0] >= crop.shape[0] or tpl.shape[1] >= crop.shape[1]:
                 continue
-            res = cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED)
-            _, val, _, loc = cv2.minMaxLoc(res)
+            _, val, _, loc = cv2.minMaxLoc(cv2.matchTemplate(crop, tpl, cv2.TM_CCOEFF_NORMED))
             if val > best:
                 best, best_xy = float(val), (rx + loc[0] + tpl.shape[1] // 2, ry + loc[1] + tpl.shape[0] // 2)
-        return best_xy if best >= 0.70 else None
+        return best_xy if best >= 0.60 else None
 
 
 def _read_gray(path: Path):
@@ -254,3 +259,15 @@ def _read_color(path: Path):
         return None
     img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
     return img if img is not None and img.size else None
+
+
+# ---------------------------------------------------------------------------
+# Inventory full: stop instead of swinging into a bag that cannot take more wood.
+# ---------------------------------------------------------------------------
+BAG_FULL_WORDS = ("背包已满", "背包空间不足", "空间不足", "背包满了", "已达上限", "无法获得更多")
+BAG_FULL_ROI = (200, 60, 880, 560)
+
+
+def bag_full_hit(runtime, frame: np.ndarray | None = None) -> str | None:
+    hit = runtime.find_text(BAG_FULL_WORDS, roi=BAG_FULL_ROI, frame=frame)
+    return getattr(hit, "text", None) if hit is not None else None
