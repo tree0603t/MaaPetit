@@ -1,23 +1,20 @@
 """Find individual trees on the stitched planet panorama (M-map view).
 
-General rules (game-wide, not tuned to one island):
-1. Strict pass: every tree look in the game has a fixed map sprite (lime cube, pink
-   blossom cube, dark green dome); template matching finds the clear ones precisely.
-2. Completion pass: stitching blurs/ghosts some rows, so a blurred, looser match is
-   accepted only on the planting grid - 14-25 px from an already accepted tree, in a
-   straight row/column/diagonal - and only with canopy-like colour and texture (rejects
-   yellow paths, flat saturated ground, sand edges, cliff corners).
-3. Water neighbourhood > 60 % (floating sea islands) is rejected.
-4. Per-user corrections in config/planet_trees_override.json ({"add": [[x, y], ...],
+Players place trees freely, so nothing here assumes spacing, rows or layout. Only rules
+that hold on every planet:
+1. Each tree look has a fixed map sprite (~20x20 px: lime cube, pink blossom cube, dark
+   green dome); template matching keeps only clear, confident matches:
+   - green / pink: TM_CCOEFF_NORMED >= 0.62
+   - dark domes:   >= 0.55, hue within 8 of the template and value std >= 24 (flat
+                   pond-green ground shares the colour but not the shading)
+2. Points whose 61x61 neighbourhood is > 60 % water are rejected (sea / pond edges).
+3. Per-user corrections in config/planet_trees_override.json ({"add": [[x, y], ...],
    "remove": [[x, y], ...]}) are applied last and survive re-detection.
 
-On the map every tree is a ~20x20 px block: lime-green cubes, pink blossom cubes and dark
-green domes. Calibrated on the user's 1969x1610 panorama (137 trees found, floating sea
-islands and pond edges rejected):
-- green / pink: TM_CCOEFF_NORMED >= 0.62
-- dark domes:   >= 0.55, hue within 8 of the template and value std >= 24 (flat pond-green
-                ground shares the colour but not the shading)
-- reject points whose 61x61 neighbourhood is > 60 % water (floating islands in the sea)
+The list is a map of *where* trees are, not a complete census: trees blurred by stitching
+are missed on purpose (guessing them caused false hits on paths and cliffs). The chop
+routine sweeps every tree it can see on screen around each listed one, so an unlisted
+tree next to a listed one still gets chopped.
 Results are cached in config/planet_trees.json and rebuilt when the panorama changes.
 """
 from __future__ import annotations
@@ -102,83 +99,7 @@ def detect_map_trees(pano_bgr: np.ndarray) -> list[MapTree]:
         if all(math.hypot(c[0] - k[0], c[1] - k[1]) > _MIN_SEPARATION for k in kept):
             kept.append(c)
     kept.sort(key=lambda c: (round(c[1] / 10), c[0]))
-    kept = kept + _complete_rows(pano_bgr, hsv, water_frac, templates, kept)
-    kept.sort(key=lambda c: (round(c[1] / 10), c[0]))
     return [MapTree(id=f"t{int(round(x))}_{int(round(y))}", x=round(x, 1), y=round(y, 1), kind=k) for x, y, _, k in kept]
-
-
-def _on_grid(a, b) -> bool:
-    dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
-    return (14 <= dx <= 25 and dy <= 5) or (14 <= dy <= 25 and dx <= 5) or (14 <= dx <= 25 and 14 <= dy <= 25)
-
-
-def _complete_rows(pano_bgr, hsv, water_frac, templates, accepted) -> list[tuple[float, float, float, str]]:
-    """Add blurred/ghosted trees that sit on the planting grid next to accepted ones."""
-    blurred = cv2.GaussianBlur(pano_bgr, (0, 0), 1.6)
-    gray = cv2.cvtColor(pano_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F))  # ksize=1, the scale the thresholds were calibrated on
-    loose: list[tuple[float, float, float, str]] = []
-    for kind, tpl in templates.items():
-        th, tw = tpl.shape[:2]
-        tpl_hsv = cv2.cvtColor(tpl, cv2.COLOR_BGR2HSV)
-        tpl_hue = float(tpl_hsv[..., 0].mean())
-        res = cv2.matchTemplate(blurred, cv2.GaussianBlur(tpl, (0, 0), 1.6), cv2.TM_CCOEFF_NORMED)
-        for x, y, score in _peaks(res, 0.45):
-            cx, cy = x + tw / 2.0, y + th / 2.0
-            if water_frac[int(cy), int(cx)] >= 0.60:
-                continue
-            patch = hsv[y : y + th, x : x + tw]
-            dh = float(patch[..., 0].mean()) - tpl_hue
-            sat = float(np.median(patch[..., 1]))
-            texture = float(lap[y : y + th, x : x + tw].mean())
-            if abs(dh) > 9 or sat < 150 or float(patch[..., 2].std()) < 14:
-                continue
-            if kind != "dark" and ((dh <= -5.5 and texture < 9.0) or (sat >= 245 and texture < 11.0)):
-                continue  # yellow path edge / flat saturated ground
-            loose.append((cx, cy, score, kind))
-    loose.sort(key=lambda c: -c[2])
-    pool = list(accepted)
-    added: list[tuple[float, float, float, str]] = []
-    grew = True
-    while grew:
-        grew = False
-        for c in loose:
-            if any(math.hypot(c[0] - a[0], c[1] - a[1]) < 14 for a in pool):
-                continue
-            if _continues_row(c, pool) or _starts_row_from(c, pool, loose):
-                pool.append(c)
-                added.append(c)
-                grew = True
-    return added
-
-
-def _starts_row_from(c, pool, loose) -> bool:
-    """c sits on the grid next to an accepted tree and another candidate continues the line:
-    a faded row whose first tree only the strict pass could see."""
-    for a in pool:
-        if not _on_grid(c, a):
-            continue
-        dx, dy = c[0] - a[0], c[1] - a[1]
-        if _near(loose, c[0] + dx, c[1] + dy):
-            return True
-    return False
-
-
-def _near(pool, x: float, y: float, tol: float = 4.0) -> bool:
-    return any(abs(p[0] - x) <= tol and abs(p[1] - y) <= tol for p in pool)
-
-
-def _continues_row(c, pool) -> bool:
-    """c extends an evenly spaced straight row (a, a+d) or fills the gap between two trees."""
-    for a in pool:
-        if not _on_grid(c, a):
-            continue
-        dx, dy = c[0] - a[0], c[1] - a[1]
-        if _near(pool, a[0] - dx, a[1] - dy):  # ... b, a, c evenly spaced
-            return True
-        if _near(pool, c[0] + dx, c[1] + dy):  # a, c, b: c fills a one-tree gap
-            return True
-    return False
 
 
 def _apply_override(trees: list[MapTree], config_dir: Path) -> list[MapTree]:
@@ -203,7 +124,7 @@ def load_or_detect_trees(config_dir: Path, pano_bgr: np.ndarray, image_file: str
     try:
         raw = json.loads(cache.read_text(encoding="utf-8"))
         if (
-            raw.get("version") == 3
+            raw.get("version") == 4
             and raw.get("image_file") == image_file
             and int(raw.get("image_mtime", -1)) == stamp
         ):
@@ -215,7 +136,7 @@ def load_or_detect_trees(config_dir: Path, pano_bgr: np.ndarray, image_file: str
         cache.write_text(
             json.dumps(
                 {
-                    "version": 3,
+                    "version": 4,
                     "image_file": image_file,
                     "image_mtime": stamp,
                     "trees": [t.__dict__ for t in trees],

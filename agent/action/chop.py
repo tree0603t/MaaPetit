@@ -539,7 +539,10 @@ def _chop_cluster(
     they are chopped (or found already chopped).
     """
     todo = order_nearest(pending, cur_xy)
-    deadline = time.monotonic() + 40.0 + 25.0 * len(todo)
+    # The map list misses trees blurred by stitching; after the listed ones keep chopping
+    # whatever tree is still visible here (players place trees freely, so no layout guess).
+    extra_budget = max(3, len(todo))
+    deadline = time.monotonic() + 40.0 + 25.0 * (len(todo) + extra_budget)
     spent_in_row = 0
     empty_scans = 0
     since_check = 0
@@ -557,7 +560,7 @@ def _chop_cluster(
         return "unreachable", player_name, cur_xy
     cur_xy = todo[0].xy
 
-    while todo and time.monotonic() < deadline:
+    while (todo or extra_budget > 0) and time.monotonic() < deadline:
         if runtime.stopped:
             return "manual_stop", player_name, cur_xy
         ok, eats, reason = ensure_stamina(runtime, food_vision, auto_eat=auto_eat, task_label="自动砍树")
@@ -569,7 +572,7 @@ def _chop_cluster(
 
         if not _aim_at_nearest_tree(runtime, tree_det):
             empty_scans += 1
-            if empty_scans >= 2:
+            if empty_scans >= 2 or not todo:
                 break
             ok, player_name = goto_next()
             if not ok:
@@ -616,21 +619,27 @@ def _chop_cluster(
             runtime.log(f"检测到提示「{full}」，背包空间不足，停止自动砍树。请清理背包后再运行。")
             return "bag_full", player_name, cur_xy
 
-        # The tree we just worked on is the pending one nearest to where we stood.
-        done = min(todo, key=lambda t: math.hypot(t.x - cur_xy[0], t.y - cur_xy[1]))
-        todo.remove(done)
-        mark_chopped([done.id])
-        cur_xy = done.xy
+        if todo:
+            # The tree we just worked on is the pending one nearest to where we stood.
+            done = min(todo, key=lambda t: math.hypot(t.x - cur_xy[0], t.y - cur_xy[1]))
+            todo.remove(done)
+            mark_chopped([done.id])
+            cur_xy = done.xy
+            left = f"本组还剩 {len(todo)} 棵"
+        else:
+            extra_budget -= 1
+            left = "地图名单外、画面里顺带发现的树"
         since_check += 1
         if outcome == "chopped":
             counters["trees"] += 1
             spent_in_row = 0
-            runtime.log(f"砍完第 {counters['trees']} 棵树，本组还剩 {len(todo)} 棵。")
+            runtime.log(f"砍完第 {counters['trees']} 棵树（{left}）。")
         else:
             spent_in_row += 1
-            runtime.log(f"这棵挥斧后没有碎木/树胶，今天已砍过（本组还剩 {len(todo)} 棵）。")
-            if spent_in_row >= 4:
-                runtime.log("连续 4 棵都已砍过，判定本组今天已砍完。")
+            runtime.log(f"这棵挥斧后没有碎木/树胶，今天已砍过（{left}）。")
+            limit = 4 if todo else 2
+            if spent_in_row >= limit:
+                runtime.log(f"连续 {limit} 棵都已砍过，判定这一片今天已砍完。")
                 break
 
         adapter.hold("backward", 0.3)
@@ -652,7 +661,7 @@ def _chop_cluster(
 
     if todo and time.monotonic() >= deadline:
         runtime.log(f"本组用时达到上限，还剩 {len(todo)} 棵，先去下一组。")
-    else:
+    elif todo:
         mark_chopped(t.id for t in todo)  # exhausted: the rest are chopped already
     return "completed", player_name, cur_xy
 
